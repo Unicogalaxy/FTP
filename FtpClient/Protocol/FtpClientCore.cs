@@ -1,0 +1,589 @@
+using System.Net;
+using System.Net.Sockets;
+using System.Text;
+using FtpClient.Business;
+using FtpClient.Models;
+
+namespace FtpClient.Protocol
+{
+    /// <summary>
+    /// FTP日志事件参数
+    /// </summary>
+    public class FtpLogEventArgs : EventArgs
+    {
+        public string Message { get; set; } = string.Empty;
+    }
+
+    /// <summary>
+    /// FTP客户端核心类 - 集成CommandBuilder、ResponseParser、DataConnectionManager和FileListParser
+    /// 实现完整的FTP协议交互，使用状态机管理连接生命周期
+    /// </summary>
+    public class FtpClientCore : IDisposable
+    {
+        private TcpClient? _controlClient;
+        private StreamReader? _reader;
+        private StreamWriter? _writer;
+        private readonly DataConnectionManager _dataConnectionManager;
+        private bool _disposed;
+
+        /// <summary>
+        /// 当前连接状态
+        /// </summary>
+        public FtpConnectionState State { get; private set; } = FtpConnectionState.Disconnected;
+
+        /// <summary>
+        /// 控制连接是否已建立
+        /// </summary>
+        public bool IsConnected => _controlClient?.Connected ?? false;
+
+        /// <summary>
+        /// FTP命令发送事件（用于日志记录）
+        /// </summary>
+        public event EventHandler<FtpLogEventArgs>? CommandSent;
+
+        /// <summary>
+        /// FTP响应接收事件（用于日志记录）
+        /// </summary>
+        public event EventHandler<FtpLogEventArgs>? ResponseReceived;
+
+        public FtpClientCore()
+        {
+            _dataConnectionManager = new DataConnectionManager();
+        }
+
+        /// <summary>
+        /// 连接到FTP服务器（TCP连接，读取220欢迎消息）
+        /// </summary>
+        /// <param name="host">服务器地址</param>
+        /// <param name="port">服务器端口</param>
+        /// <param name="timeoutMs">连接超时（毫秒），默认10000</param>
+        /// <returns>连接是否成功</returns>
+        public bool Connect(string host, int port, int timeoutMs = 10000)
+        {
+            if (State != FtpConnectionState.Disconnected)
+                throw new InvalidOperationException("已经存在活跃连接，请先断开。");
+
+            State = FtpConnectionState.Connecting;
+
+            try
+            {
+                _controlClient = new TcpClient();
+                var connectTask = _controlClient.ConnectAsync(host, port);
+                if (!connectTask.Wait(TimeSpan.FromMilliseconds(timeoutMs)))
+                {
+                    CleanupConnection();
+                    State = FtpConnectionState.Disconnected;
+                    throw new TimeoutException($"连接服务器超时（{timeoutMs}毫秒）");
+                }
+
+                var stream = _controlClient.GetStream();
+                _reader = new StreamReader(stream, Encoding.ASCII);
+                _writer = new StreamWriter(stream, new UTF8Encoding(false)) { AutoFlush = true };
+
+                // Read the 220 welcome message
+                var response = ReadResponse();
+                if (response.Code != 220)
+                {
+                    CleanupConnection();
+                    State = FtpConnectionState.Disconnected;
+                    return false;
+                }
+
+                State = FtpConnectionState.Connected;
+                return true;
+            }
+            catch (TimeoutException)
+            {
+                State = FtpConnectionState.Disconnected;
+                throw;
+            }
+            catch (Exception ex)
+            {
+                CleanupConnection();
+                State = FtpConnectionState.Disconnected;
+                throw new IOException($"连接失败: {ex.Message}", ex);
+            }
+        }
+
+        /// <summary>
+        /// 登录FTP服务器（USER + PASS命令）
+        /// </summary>
+        /// <param name="username">用户名</param>
+        /// <param name="password">密码</param>
+        /// <returns>登录是否成功</returns>
+        public bool Login(string username, string password)
+        {
+            if (State != FtpConnectionState.Connected)
+                throw new InvalidOperationException("未连接到服务器，请先调用Connect。");
+
+            State = FtpConnectionState.Authenticating;
+
+            // Send USER command
+            SendCommand(CommandBuilder.User(username));
+            var userResponse = ReadResponse();
+
+            if (userResponse.Code == 230)
+            {
+                // Some servers accept login with just USER
+                State = FtpConnectionState.Authenticated;
+                return true;
+            }
+
+            if (userResponse.Code != 331)
+            {
+                // Unexpected response
+                State = FtpConnectionState.Connected;
+                return false;
+            }
+
+            // Send PASS command
+            SendCommand(CommandBuilder.Pass(password));
+            var passResponse = ReadResponse();
+
+            if (passResponse.Code == 230)
+            {
+                State = FtpConnectionState.Authenticated;
+                return true;
+            }
+
+            if (passResponse.Code == 530)
+            {
+                // Authentication failed - stay Connected so user can retry
+                State = FtpConnectionState.Connected;
+                return false;
+            }
+
+            // Other unexpected response
+            State = FtpConnectionState.Connected;
+            return false;
+        }
+
+        /// <summary>
+        /// 断开FTP连接（发送QUIT命令，关闭所有连接）
+        /// </summary>
+        public void Disconnect()
+        {
+            try
+            {
+                if (IsConnected && _writer != null)
+                {
+                    SendCommand(CommandBuilder.Quit());
+                    try
+                    {
+                        ReadResponse();
+                    }
+                    catch
+                    {
+                        // Ignore response errors during disconnect
+                    }
+                }
+            }
+            catch
+            {
+                // Ignore errors during disconnect
+            }
+            finally
+            {
+                _dataConnectionManager.CloseDataConnection();
+                CleanupConnection();
+                State = FtpConnectionState.Disconnected;
+            }
+        }
+
+        /// <summary>
+        /// 获取当前工作目录（PWD命令）
+        /// </summary>
+        /// <returns>当前目录路径</returns>
+        public string GetCurrentDirectory()
+        {
+            EnsureAuthenticated();
+
+            SendCommand(CommandBuilder.Pwd());
+            var response = ReadResponse();
+
+            if (response.Code != 257)
+                throw new IOException($"PWD命令失败: {response.Code} {response.Message}");
+
+            return ResponseParser.ParsePwdResponse(response.Message);
+        }
+
+        /// <summary>
+        /// 切换工作目录（CWD命令）
+        /// </summary>
+        /// <param name="path">目标目录路径</param>
+        /// <returns>切换是否成功</returns>
+        public bool ChangeDirectory(string path)
+        {
+            EnsureAuthenticated();
+
+            SendCommand(CommandBuilder.Cwd(path));
+            var response = ReadResponse();
+
+            return response.Code == 250;
+        }
+
+        /// <summary>
+        /// 获取当前目录的文件列表（PASV + LIST命令）
+        /// </summary>
+        /// <returns>文件信息列表</returns>
+        public List<FtpFileInfo> ListDirectory()
+        {
+            EnsureAuthenticated();
+
+            // Establish data connection
+            var dataClient = EstablishDataConnection();
+
+            // Send LIST command
+            SendCommand(CommandBuilder.List());
+            var response = ReadResponse();
+
+            if (!response.IsPositivePreliminary && !response.IsSuccess)
+            {
+                _dataConnectionManager.CloseDataConnection();
+                throw new IOException($"LIST命令失败: {response.Code} {response.Message}");
+            }
+
+            // Read data from data connection
+            string listData;
+            using (var dataStream = dataClient.GetStream())
+            using (var dataReader = new StreamReader(dataStream, Encoding.UTF8))
+            {
+                listData = dataReader.ReadToEnd();
+            }
+
+            // Close data connection
+            _dataConnectionManager.CloseDataConnection();
+
+            // Read the transfer complete response (226)
+            var completeResponse = ReadResponse();
+
+            // Parse the directory listing
+            return FileListParser.Parse(listData);
+        }
+
+        /// <summary>
+        /// 获取远程文件大小（SIZE命令）
+        /// </summary>
+        /// <param name="remoteFile">远程文件路径</param>
+        /// <returns>文件大小（字节）</returns>
+        public long GetFileSize(string remoteFile)
+        {
+            EnsureAuthenticated();
+
+            SendCommand(CommandBuilder.Size(remoteFile));
+            var response = ReadResponse();
+
+            if (response.Code != 213)
+                throw new IOException($"SIZE命令失败: {response.Code} {response.Message}");
+
+            if (!long.TryParse(response.Message.Trim(), out long size))
+                throw new FormatException($"无法解析文件大小: '{response.Message}'");
+
+            return size;
+        }
+
+        /// <summary>
+        /// 设置二进制传输模式（TYPE I命令）
+        /// </summary>
+        public void SetBinaryMode()
+        {
+            EnsureAuthenticated();
+
+            SendCommand(CommandBuilder.Type("I"));
+            var response = ReadResponse();
+
+            if (response.Code != 200)
+                throw new IOException($"TYPE I命令失败: {response.Code} {response.Message}");
+        }
+
+        /// <summary>
+        /// 打开下载流（可选REST偏移 + RETR命令）
+        /// </summary>
+        /// <param name="remoteFile">远程文件路径</param>
+        /// <param name="offset">断点偏移量，0表示从头开始</param>
+        /// <returns>数据连接的NetworkStream</returns>
+        public Stream OpenDownloadStream(string remoteFile, long offset = 0)
+        {
+            EnsureAuthenticated();
+            State = FtpConnectionState.Transferring;
+
+            try
+            {
+                // Establish data connection
+                var dataClient = EstablishDataConnection();
+
+                // Send REST if offset > 0
+                if (offset > 0)
+                {
+                    SendCommand(CommandBuilder.Rest(offset));
+                    var restResponse = ReadResponse();
+                    if (restResponse.Code != 350)
+                        throw new IOException($"REST命令失败: {restResponse.Code} {restResponse.Message}");
+                }
+
+                // Send RETR command
+                SendCommand(CommandBuilder.Retr(remoteFile));
+                var response = ReadResponse();
+
+                if (!response.IsPositivePreliminary)
+                {
+                    _dataConnectionManager.CloseDataConnection();
+                    State = FtpConnectionState.Authenticated;
+                    throw new IOException($"RETR命令失败: {response.Code} {response.Message}");
+                }
+
+                return dataClient.GetStream();
+            }
+            catch
+            {
+                State = FtpConnectionState.Authenticated;
+                throw;
+            }
+        }
+
+        /// <summary>
+        /// 打开上传流（可选REST偏移 + STOR命令）
+        /// </summary>
+        /// <param name="remoteFile">远程文件路径</param>
+        /// <param name="offset">断点偏移量，0表示从头开始</param>
+        /// <returns>数据连接的NetworkStream</returns>
+        public Stream OpenUploadStream(string remoteFile, long offset = 0)
+        {
+            EnsureAuthenticated();
+            State = FtpConnectionState.Transferring;
+
+            try
+            {
+                // Establish data connection
+                var dataClient = EstablishDataConnection();
+
+                // Send REST if offset > 0
+                if (offset > 0)
+                {
+                    SendCommand(CommandBuilder.Rest(offset));
+                    var restResponse = ReadResponse();
+                    if (restResponse.Code != 350)
+                        throw new IOException($"REST命令失败: {restResponse.Code} {restResponse.Message}");
+                }
+
+                // Send STOR command
+                SendCommand(CommandBuilder.Stor(remoteFile));
+                var response = ReadResponse();
+
+                if (!response.IsPositivePreliminary)
+                {
+                    _dataConnectionManager.CloseDataConnection();
+                    State = FtpConnectionState.Authenticated;
+                    throw new IOException($"STOR命令失败: {response.Code} {response.Message}");
+                }
+
+                return dataClient.GetStream();
+            }
+            catch
+            {
+                State = FtpConnectionState.Authenticated;
+                throw;
+            }
+        }
+
+        /// <summary>
+        /// 中止当前传输（ABOR命令）
+        /// </summary>
+        public void Abort()
+        {
+            if (!IsConnected)
+                return;
+
+            SendCommand(CommandBuilder.Abor());
+            var response = ReadResponse();
+
+            // ABOR may return 426 (transfer aborted) followed by 226, or just 226
+            if (response.Code == 426)
+            {
+                // Read the follow-up 226 response
+                ReadResponse();
+            }
+
+            _dataConnectionManager.CloseDataConnection();
+            State = FtpConnectionState.Authenticated;
+        }
+
+        /// <summary>
+        /// 完成传输后读取服务器的226完成响应，并将状态从Transferring恢复为Authenticated
+        /// </summary>
+        public FtpResponse FinalizeTransfer()
+        {
+            var response = ReadResponse();
+            _dataConnectionManager.CloseDataConnection();
+            State = FtpConnectionState.Authenticated;
+            return response;
+        }
+
+        #region Helper Methods
+
+        /// <summary>
+        /// 发送FTP命令到服务器并触发CommandSent事件
+        /// </summary>
+        private void SendCommand(string command)
+        {
+            if (_writer == null)
+                throw new InvalidOperationException("控制连接未建立。");
+
+            // Write command (already has CRLF from CommandBuilder)
+            _writer.Write(command);
+
+            // Raise event - mask password for logging
+            string logMessage = command.TrimEnd('\r', '\n');
+            if (logMessage.StartsWith("PASS ", StringComparison.OrdinalIgnoreCase))
+            {
+                logMessage = "PASS ****";
+            }
+            OnCommandSent(logMessage);
+        }
+
+        /// <summary>
+        /// 从服务器读取响应并触发ResponseReceived事件
+        /// </summary>
+        private FtpResponse ReadResponse()
+        {
+            if (_reader == null)
+                throw new InvalidOperationException("控制连接未建立。");
+
+            var response = ResponseParser.ReadResponse(_reader);
+
+            OnResponseReceived($"{response.Code} {response.Message}");
+
+            return response;
+        }
+
+        /// <summary>
+        /// 建立数据连接（先尝试PASV，失败则切换PORT模式）
+        /// </summary>
+        private TcpClient EstablishDataConnection()
+        {
+            // Try PASV mode first
+            try
+            {
+                SendCommand(CommandBuilder.Pasv());
+                var pasvResponse = ReadResponse();
+
+                if (pasvResponse.Code == 227)
+                {
+                    var (ip, port) = ResponseParser.ParsePasvResponse(pasvResponse.Message);
+                    return _dataConnectionManager.ConnectPassive(ip, port);
+                }
+            }
+            catch
+            {
+                // PASV failed, try PORT mode
+            }
+
+            // Fallback to PORT (active) mode
+            return EstablishActiveConnection();
+        }
+
+        /// <summary>
+        /// 建立主动模式数据连接
+        /// </summary>
+        private TcpClient EstablishActiveConnection()
+        {
+            // Get local IP from the control connection
+            if (_controlClient?.Client.LocalEndPoint is not IPEndPoint localEndPoint)
+                throw new IOException("无法获取本地IP地址。");
+
+            string localIp = localEndPoint.Address.ToString();
+
+            // Find an available port
+            int localPort = GetAvailablePort();
+
+            // Send PORT command
+            string portArg = _dataConnectionManager.GetPortArgument(localIp, localPort);
+            SendCommand(CommandBuilder.Port(portArg));
+            var portResponse = ReadResponse();
+
+            if (portResponse.Code != 200)
+                throw new IOException($"PORT命令失败: {portResponse.Code} {portResponse.Message}");
+
+            // Listen for server connection
+            return _dataConnectionManager.ListenActive(localPort);
+        }
+
+        /// <summary>
+        /// 查找可用的本地端口
+        /// </summary>
+        private static int GetAvailablePort()
+        {
+            var listener = new TcpListener(IPAddress.Any, 0);
+            listener.Start();
+            int port = ((IPEndPoint)listener.LocalEndpoint).Port;
+            listener.Stop();
+            return port;
+        }
+
+        /// <summary>
+        /// 确保已经通过认证
+        /// </summary>
+        private void EnsureAuthenticated()
+        {
+            if (State != FtpConnectionState.Authenticated && State != FtpConnectionState.Transferring)
+                throw new InvalidOperationException("未认证，请先登录。");
+        }
+
+        /// <summary>
+        /// 清理控制连接资源
+        /// </summary>
+        private void CleanupConnection()
+        {
+            _reader?.Dispose();
+            _reader = null;
+
+            _writer?.Dispose();
+            _writer = null;
+
+            _controlClient?.Close();
+            _controlClient = null;
+        }
+
+        /// <summary>
+        /// 触发CommandSent事件
+        /// </summary>
+        private void OnCommandSent(string message)
+        {
+            CommandSent?.Invoke(this, new FtpLogEventArgs { Message = message });
+        }
+
+        /// <summary>
+        /// 触发ResponseReceived事件
+        /// </summary>
+        private void OnResponseReceived(string message)
+        {
+            ResponseReceived?.Invoke(this, new FtpLogEventArgs { Message = message });
+        }
+
+        #endregion
+
+        #region IDisposable
+
+        public void Dispose()
+        {
+            Dispose(true);
+            GC.SuppressFinalize(this);
+        }
+
+        protected virtual void Dispose(bool disposing)
+        {
+            if (!_disposed)
+            {
+                if (disposing)
+                {
+                    _dataConnectionManager.CloseDataConnection();
+                    _dataConnectionManager.Dispose();
+                    CleanupConnection();
+                }
+                _disposed = true;
+            }
+        }
+
+        #endregion
+    }
+}
