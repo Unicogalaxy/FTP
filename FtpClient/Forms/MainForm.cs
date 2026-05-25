@@ -31,6 +31,9 @@ namespace FtpClient.Forms
         private TextBox _txtPassword = null!;
         private Button _btnConnect = null!;
         private Button _btnDisconnect = null!;
+        private ComboBox _cmbConnectionMode = null!;
+        private CheckBox _chkAcceptSelfSigned = null!;
+        private Label _lblEncryptionStatus = null!;
 
         // === 左侧本地文件面板控件 ===
         private Label _lblLocalTitle = null!;
@@ -134,6 +137,9 @@ namespace FtpClient.Forms
         public Button BtnResume => _btnResume;
         public Button BtnCancel => _btnCancel;
         public RichTextBox RtbLog => _rtbLog;
+        public ComboBox CmbConnectionMode => _cmbConnectionMode;
+        public CheckBox ChkAcceptSelfSigned => _chkAcceptSelfSigned;
+        public Label LblEncryptionStatus => _lblEncryptionStatus;
 
         private void InitializeControls()
         {
@@ -162,11 +168,42 @@ namespace FtpClient.Forms
             _btnConnect = new Button { Text = "连接", Location = new Point(665, 8), Width = 70, Height = 26 };
             _btnDisconnect = new Button { Text = "断开", Location = new Point(742, 8), Width = 70, Height = 26 };
 
+            // 连接模式下拉框
+            _cmbConnectionMode = new ComboBox
+            {
+                Location = new Point(820, 10),
+                Width = 140,
+                DropDownStyle = ComboBoxStyle.DropDownList
+            };
+            _cmbConnectionMode.Items.AddRange(new object[] { "FTP（明文）", "FTPS（显式TLS）" });
+            _cmbConnectionMode.SelectedIndex = 0; // 默认选中"FTP（明文）"
+            _cmbConnectionMode.SelectedIndexChanged += CmbConnectionMode_SelectedIndexChanged;
+
+            // 接受自签名证书复选框（初始隐藏）
+            _chkAcceptSelfSigned = new CheckBox
+            {
+                Text = "接受自签名证书",
+                Location = new Point(968, 12),
+                AutoSize = true,
+                Visible = false
+            };
+
+            // 加密状态指示标签
+            _lblEncryptionStatus = new Label
+            {
+                Text = "",
+                Location = new Point(1110, 14),
+                AutoSize = true,
+                ForeColor = Color.Green,
+                Visible = false
+            };
+
             _connectionPanel.Controls.AddRange(new Control[]
             {
                 _lblHost, _txtHost, _lblPort, _txtPort,
                 _lblUsername, _txtUsername, _lblPassword, _txtPassword,
-                _btnConnect, _btnDisconnect
+                _btnConnect, _btnDisconnect,
+                _cmbConnectionMode, _chkAcceptSelfSigned, _lblEncryptionStatus
             });
 
             // === 主体区域：使用SplitContainer分上下两部分 ===
@@ -413,6 +450,87 @@ namespace FtpClient.Forms
             {
                 // DB not available - app still works without resume
             }
+
+            // 加载TLS配置并应用到GUI控件
+            LoadTlsSettings();
+        }
+
+        /// <summary>
+        /// 从appsettings.json加载TLS配置并应用到GUI控件
+        /// </summary>
+        private void LoadTlsSettings()
+        {
+            try
+            {
+                string configPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "appsettings.json");
+                if (!File.Exists(configPath)) return;
+
+                string json = File.ReadAllText(configPath);
+                using var doc = JsonDocument.Parse(json);
+
+                if (doc.RootElement.TryGetProperty("TlsSettings", out var tlsSection))
+                {
+                    // 读取连接模式
+                    if (tlsSection.TryGetProperty("Mode", out var modeProp))
+                    {
+                        string modeStr = modeProp.GetString() ?? "PlainFtp";
+                        _cmbConnectionMode.SelectedIndex = modeStr == "ExplicitFtps" ? 1 : 0;
+                    }
+
+                    // 读取是否接受自签名证书
+                    if (tlsSection.TryGetProperty("AcceptSelfSignedCertificates", out var acceptProp))
+                    {
+                        _chkAcceptSelfSigned.Checked = acceptProp.GetBoolean();
+                    }
+                }
+                // 若不存在TlsSettings节，保持默认值（PlainFtp，不接受自签名）
+            }
+            catch
+            {
+                // 配置读取失败时保持默认值
+            }
+        }
+
+        /// <summary>
+        /// 将当前TLS配置保存到appsettings.json
+        /// </summary>
+        private void SaveTlsSettings()
+        {
+            try
+            {
+                string configPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "appsettings.json");
+
+                // 读取现有配置（若存在）
+                Dictionary<string, object>? root = null;
+                if (File.Exists(configPath))
+                {
+                    string existingJson = File.ReadAllText(configPath);
+                    root = JsonSerializer.Deserialize<Dictionary<string, object>>(existingJson,
+                        new JsonSerializerOptions { PropertyNameCaseInsensitive = true });
+                }
+                root ??= new Dictionary<string, object>();
+
+                // 构建TlsSettings对象
+                string modeStr = _cmbConnectionMode.SelectedIndex == 1 ? "ExplicitFtps" : "PlainFtp";
+                var tlsConfig = new Dictionary<string, object>
+                {
+                    ["Mode"] = modeStr,
+                    ["AcceptSelfSignedCertificates"] = _chkAcceptSelfSigned.Checked
+                };
+
+                root["TlsSettings"] = tlsConfig;
+
+                // 写回配置文件
+                string updatedJson = JsonSerializer.Serialize(root, new JsonSerializerOptions
+                {
+                    WriteIndented = true
+                });
+                File.WriteAllText(configPath, updatedJson);
+            }
+            catch
+            {
+                // 配置保存失败时静默处理，不影响用户操作
+            }
         }
 
         private void ShowDatabaseConfig()
@@ -442,6 +560,7 @@ namespace FtpClient.Forms
             _btnUpload.Click += BtnUpload_Click;
             _btnCancel.Click += BtnCancel_Click;
             _btnResume.Click += BtnResume_Click;
+            _chkAcceptSelfSigned.CheckedChanged += ChkAcceptSelfSigned_CheckedChanged;
 
             _transferManager.ProgressChanged += TransferManager_ProgressChanged;
             _transferManager.TransferCompleted += TransferManager_TransferCompleted;
@@ -451,6 +570,33 @@ namespace FtpClient.Forms
         #endregion
 
         #region 连接事件处理 (Task 11.1)
+
+        /// <summary>
+        /// 连接模式下拉框选择变更事件 - 选择FTPS时显示复选框，选择FTP时隐藏
+        /// </summary>
+        private void CmbConnectionMode_SelectedIndexChanged(object? sender, EventArgs e)
+        {
+            bool isFtps = _cmbConnectionMode.SelectedIndex == 1;
+            _chkAcceptSelfSigned.Visible = isFtps;
+
+            // 若非FTPS模式，隐藏加密状态标签
+            if (!isFtps)
+            {
+                _lblEncryptionStatus.Visible = false;
+            }
+
+            // 保存当前TLS配置到appsettings.json
+            SaveTlsSettings();
+        }
+
+        /// <summary>
+        /// 接受自签名证书复选框状态变更事件 - 保存配置
+        /// </summary>
+        private void ChkAcceptSelfSigned_CheckedChanged(object? sender, EventArgs e)
+        {
+            // 保存当前TLS配置到appsettings.json
+            SaveTlsSettings();
+        }
 
         private void BtnConnect_Click(object? sender, EventArgs e)
         {
@@ -470,6 +616,20 @@ namespace FtpClient.Forms
                 _ftpClient = new FtpClientCore();
                 _ftpClient.CommandSent += FtpClient_CommandSent;
                 _ftpClient.ResponseReceived += FtpClient_ResponseReceived;
+
+                // 读取连接模式和TLS配置
+                var connectionMode = _cmbConnectionMode.SelectedIndex == 1
+                    ? ConnectionMode.ExplicitFtps
+                    : ConnectionMode.PlainFtp;
+                _ftpClient.Mode = connectionMode;
+                _ftpClient.TlsSettings = new TlsSettings
+                {
+                    Mode = connectionMode,
+                    AcceptSelfSignedCertificates = _chkAcceptSelfSigned.Checked
+                };
+
+                // 订阅TLS握手完成事件
+                _ftpClient.TlsHandshakeCompleted += FtpClient_TlsHandshakeCompleted;
 
                 if (!_ftpClient.Connect(host, port))
                 {
@@ -491,13 +651,68 @@ namespace FtpClient.Forms
                 }
 
                 SetConnectedState(true);
+
+                // 若FTPS模式连接成功，显示加密状态标签
+                if (connectionMode == ConnectionMode.ExplicitFtps && _ftpClient.IsTlsActive)
+                {
+                    var tlsVersion = _ftpClient.TlsSettings.EnabledProtocols.HasFlag(
+                        System.Security.Authentication.SslProtocols.Tls13)
+                        ? "1.3" : "1.2";
+                    // 优先使用实际协商的TLS版本（通过事件获取）
+                    _lblEncryptionStatus.Text = $"🔒 已加密 (TLS)";
+                    _lblEncryptionStatus.Visible = true;
+                    AppendLog($"连接模式: FTPS - 已加密");
+                }
+                else
+                {
+                    _lblEncryptionStatus.Visible = false;
+                    AppendLog("连接模式: 纯文本FTP");
+                }
+
                 RefreshRemoteList();
+            }
+            catch (IOException ex) when (ex.Message.Contains("TLS") || ex.Message.Contains("加密") || ex.Message.Contains("证书"))
+            {
+                // TLS相关错误：在日志面板中显示详细信息
+                AppendLog($"TLS错误: {ex.Message}");
+                if (ex.InnerException != null)
+                {
+                    AppendLog($"  详细: {ex.InnerException.Message}");
+                }
+                MessageBox.Show($"TLS连接错误: {ex.Message}", "TLS错误", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                _lblEncryptionStatus.Visible = false;
             }
             catch (Exception ex)
             {
                 AppendLog($"连接错误: {ex.Message}");
                 MessageBox.Show($"连接错误: {ex.Message}", "错误", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                _lblEncryptionStatus.Visible = false;
             }
+        }
+
+        /// <summary>
+        /// TLS握手完成事件处理 - 在日志中记录TLS版本和密码套件，更新加密状态标签
+        /// </summary>
+        private void FtpClient_TlsHandshakeCompleted(object? sender, TlsHandshakeEventArgs e)
+        {
+            if (InvokeRequired)
+            {
+                Invoke(() => FtpClient_TlsHandshakeCompleted(sender, e));
+                return;
+            }
+
+            // 记录TLS握手信息到日志
+            AppendLog($"TLS握手完成 - 版本: {e.TlsVersion}, 密码套件: {e.CipherSuite}");
+
+            // 更新加密状态标签，显示实际协商的TLS版本
+            string versionStr = e.TlsVersion switch
+            {
+                System.Security.Authentication.SslProtocols.Tls13 => "1.3",
+                System.Security.Authentication.SslProtocols.Tls12 => "1.2",
+                _ => e.TlsVersion.ToString()
+            };
+            _lblEncryptionStatus.Text = $"🔒 已加密 (TLS {versionStr})";
+            _lblEncryptionStatus.Visible = true;
         }
 
         private void BtnDisconnect_Click(object? sender, EventArgs e)
@@ -515,6 +730,9 @@ namespace FtpClient.Forms
                 _lvRemote.Items.Clear();
                 _lblRemotePath.Text = "/";
                 _currentRemotePath = "/";
+                // 断开连接时隐藏加密状态标签
+                _lblEncryptionStatus.Visible = false;
+                _lblEncryptionStatus.Text = "";
             }
         }
 

@@ -145,6 +145,39 @@ namespace FtpClient.Protocol
         }
 
         /// <summary>
+        /// 构造AUTH TLS命令 - 请求升级为TLS连接
+        /// </summary>
+        public static string AuthTls()
+        {
+            return BuildCommand("AUTH TLS");
+        }
+
+        /// <summary>
+        /// 构造PBSZ命令 - 设置保护缓冲区大小
+        /// </summary>
+        /// <param name="size">缓冲区大小（TLS模式下通常为0）</param>
+        public static string Pbsz(int size)
+        {
+            return BuildCommand("PBSZ", size.ToString());
+        }
+
+        /// <summary>
+        /// 构造PROT P命令 - 设置数据通道保护级别为Private（加密）
+        /// </summary>
+        public static string ProtP()
+        {
+            return BuildCommand("PROT P");
+        }
+
+        /// <summary>
+        /// 构造PROT C命令 - 设置数据通道保护级别为Clear（明文）
+        /// </summary>
+        public static string ProtC()
+        {
+            return BuildCommand("PROT C");
+        }
+
+        /// <summary>
         /// 构造无参数FTP命令
         /// </summary>
         private static string BuildCommand(string command)

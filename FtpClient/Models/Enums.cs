@@ -42,4 +42,20 @@ namespace FtpClient.Models
         Passive,
         Active
     }
+
+    /// <summary>
+    /// FTP连接模式枚举
+    /// </summary>
+    public enum ConnectionMode
+    {
+        /// <summary>
+        /// 纯文本FTP（不加密）
+        /// </summary>
+        PlainFtp,
+
+        /// <summary>
+        /// Explicit FTPS（显式TLS，先TCP后AUTH TLS升级）
+        /// </summary>
+        ExplicitFtps
+    }
 }

@@ -1,5 +1,7 @@
 using System.Net;
+using System.Net.Security;
 using System.Net.Sockets;
+using System.Security.Authentication;
 using System.Text;
 using FtpClient.Business;
 using FtpClient.Models;
@@ -15,6 +17,27 @@ namespace FtpClient.Protocol
     }
 
     /// <summary>
+    /// TLS握手完成事件参数 - 携带TLS版本和密码套件信息
+    /// </summary>
+    public class TlsHandshakeEventArgs : EventArgs
+    {
+        /// <summary>
+        /// 协商的TLS协议版本
+        /// </summary>
+        public SslProtocols TlsVersion { get; set; }
+
+        /// <summary>
+        /// 协商的密码套件
+        /// </summary>
+        public string? CipherSuite { get; set; }
+
+        /// <summary>
+        /// 描述信息
+        /// </summary>
+        public string Message { get; set; } = string.Empty;
+    }
+
+    /// <summary>
     /// FTP客户端核心类 - 集成CommandBuilder、ResponseParser、DataConnectionManager和FileListParser
     /// 实现完整的FTP协议交互，使用状态机管理连接生命周期
     /// </summary>
@@ -24,6 +47,8 @@ namespace FtpClient.Protocol
         private StreamReader? _reader;
         private StreamWriter? _writer;
         private readonly DataConnectionManager _dataConnectionManager;
+        private TlsManager? _tlsManager;
+        private string? _host;
         private bool _disposed;
 
         /// <summary>
@@ -37,6 +62,21 @@ namespace FtpClient.Protocol
         public bool IsConnected => _controlClient?.Connected ?? false;
 
         /// <summary>
+        /// FTP连接模式（纯文本或FTPS）
+        /// </summary>
+        public ConnectionMode Mode { get; set; } = ConnectionMode.PlainFtp;
+
+        /// <summary>
+        /// TLS配置
+        /// </summary>
+        public TlsSettings TlsSettings { get; set; } = new TlsSettings();
+
+        /// <summary>
+        /// 当前TLS是否已激活（控制连接已加密）
+        /// </summary>
+        public bool IsTlsActive => _tlsManager?.IsTlsActive ?? false;
+
+        /// <summary>
         /// FTP命令发送事件（用于日志记录）
         /// </summary>
         public event EventHandler<FtpLogEventArgs>? CommandSent;
@@ -45,6 +85,11 @@ namespace FtpClient.Protocol
         /// FTP响应接收事件（用于日志记录）
         /// </summary>
         public event EventHandler<FtpLogEventArgs>? ResponseReceived;
+
+        /// <summary>
+        /// TLS握手完成事件（携带TLS版本和密码套件信息）
+        /// </summary>
+        public event EventHandler<TlsHandshakeEventArgs>? TlsHandshakeCompleted;
 
         public FtpClientCore()
         {
@@ -64,6 +109,7 @@ namespace FtpClient.Protocol
                 throw new InvalidOperationException("已经存在活跃连接，请先断开。");
 
             State = FtpConnectionState.Connecting;
+            _host = host;
 
             try
             {
@@ -89,6 +135,12 @@ namespace FtpClient.Protocol
                     return false;
                 }
 
+                // 若模式为ExplicitFtps，执行TLS升级
+                if (Mode == ConnectionMode.ExplicitFtps)
+                {
+                    UpgradeToTls();
+                }
+
                 State = FtpConnectionState.Connected;
                 return true;
             }
@@ -97,11 +149,24 @@ namespace FtpClient.Protocol
                 State = FtpConnectionState.Disconnected;
                 throw;
             }
-            catch (Exception ex)
+            catch (AuthenticationException ex)
+            {
+                // TLS握手异常：关闭连接并传播错误信息
+                CleanupConnection();
+                State = FtpConnectionState.Disconnected;
+                throw new IOException($"TLS握手失败: {ex.Message}", ex);
+            }
+            catch (Exception ex) when (ex is not IOException || !ex.Message.StartsWith("服务器不支持TLS"))
             {
                 CleanupConnection();
                 State = FtpConnectionState.Disconnected;
                 throw new IOException($"连接失败: {ex.Message}", ex);
+            }
+            catch
+            {
+                CleanupConnection();
+                State = FtpConnectionState.Disconnected;
+                throw;
             }
         }
 
@@ -243,12 +308,21 @@ namespace FtpClient.Protocol
                 throw new IOException($"LIST命令失败: {response.Code} {response.Message}");
             }
 
-            // Read data from data connection
+            // Read data from data connection（使用GetDataStream支持TLS包装）
             string listData;
-            using (var dataStream = dataClient.GetStream())
-            using (var dataReader = new StreamReader(dataStream, Encoding.UTF8))
+            try
             {
-                listData = dataReader.ReadToEnd();
+                using (var dataStream = GetDataStream(dataClient))
+                using (var dataReader = new StreamReader(dataStream, Encoding.UTF8))
+                {
+                    listData = dataReader.ReadToEnd();
+                }
+            }
+            catch (AuthenticationException ex)
+            {
+                // 数据连接TLS握手失败：关闭数据连接，记录错误
+                _dataConnectionManager.CloseDataConnection();
+                throw new IOException($"数据通道加密握手失败：{ex.Message}", ex);
             }
 
             // Close data connection
@@ -301,7 +375,7 @@ namespace FtpClient.Protocol
         /// </summary>
         /// <param name="remoteFile">远程文件路径</param>
         /// <param name="offset">断点偏移量，0表示从头开始</param>
-        /// <returns>数据连接的NetworkStream</returns>
+        /// <returns>数据连接的Stream（FTPS模式下为TLS加密流）</returns>
         public Stream OpenDownloadStream(string remoteFile, long offset = 0)
         {
             EnsureAuthenticated();
@@ -332,7 +406,15 @@ namespace FtpClient.Protocol
                     throw new IOException($"RETR命令失败: {response.Code} {response.Message}");
                 }
 
-                return dataClient.GetStream();
+                // 使用GetDataStream支持TLS包装
+                return GetDataStream(dataClient);
+            }
+            catch (AuthenticationException ex)
+            {
+                // 数据连接TLS握手失败：关闭数据连接，记录错误
+                _dataConnectionManager.CloseDataConnection();
+                State = FtpConnectionState.Authenticated;
+                throw new IOException($"数据通道加密握手失败：{ex.Message}", ex);
             }
             catch
             {
@@ -346,7 +428,7 @@ namespace FtpClient.Protocol
         /// </summary>
         /// <param name="remoteFile">远程文件路径</param>
         /// <param name="offset">断点偏移量，0表示从头开始</param>
-        /// <returns>数据连接的NetworkStream</returns>
+        /// <returns>数据连接的Stream（FTPS模式下为TLS加密流）</returns>
         public Stream OpenUploadStream(string remoteFile, long offset = 0)
         {
             EnsureAuthenticated();
@@ -377,7 +459,15 @@ namespace FtpClient.Protocol
                     throw new IOException($"STOR命令失败: {response.Code} {response.Message}");
                 }
 
-                return dataClient.GetStream();
+                // 使用GetDataStream支持TLS包装
+                return GetDataStream(dataClient);
+            }
+            catch (AuthenticationException ex)
+            {
+                // 数据连接TLS握手失败：关闭数据连接，记录错误
+                _dataConnectionManager.CloseDataConnection();
+                State = FtpConnectionState.Authenticated;
+                throw new IOException($"数据通道加密握手失败：{ex.Message}", ex);
             }
             catch
             {
@@ -422,6 +512,79 @@ namespace FtpClient.Protocol
         #region Helper Methods
 
         /// <summary>
+        /// 执行TLS升级流程：AUTH TLS → SslStream包装 → PBSZ 0 → PROT P
+        /// </summary>
+        /// <exception cref="IOException">服务器不支持TLS或TLS协商失败</exception>
+        /// <exception cref="AuthenticationException">TLS握手失败</exception>
+        private void UpgradeToTls()
+        {
+            // 初始化TlsManager
+            _tlsManager = new TlsManager(TlsSettings);
+
+            // 发送AUTH TLS命令
+            SendCommand(CommandBuilder.AuthTls());
+            var authResponse = ReadResponse();
+
+            // 检查AUTH TLS响应
+            if (authResponse.Code == 500 || authResponse.Code == 502)
+            {
+                // 服务器不支持TLS，断开并抛出异常
+                CleanupConnection();
+                throw new IOException("服务器不支持TLS加密，请使用纯文本FTP模式");
+            }
+
+            if (authResponse.Code != 234)
+            {
+                CleanupConnection();
+                throw new IOException($"AUTH TLS命令失败: {authResponse.Code} {authResponse.Message}");
+            }
+
+            // 调用TlsManager.WrapControlStream进行TLS握手
+            var networkStream = _controlClient!.GetStream();
+            SslStream sslStream;
+            try
+            {
+                sslStream = _tlsManager.WrapControlStream(networkStream, _host!);
+            }
+            catch (AuthenticationException ex)
+            {
+                // TLS握手异常：关闭连接并传播错误
+                CleanupConnection();
+                throw new AuthenticationException($"TLS握手失败: {ex.Message}", ex);
+            }
+
+            // 使用加密后的SslStream重建StreamReader和StreamWriter
+            _reader = new StreamReader(sslStream, Encoding.ASCII);
+            _writer = new StreamWriter(sslStream, new UTF8Encoding(false)) { AutoFlush = true };
+
+            // 触发TLS握手完成事件
+            OnTlsHandshakeCompleted(new TlsHandshakeEventArgs
+            {
+                TlsVersion = _tlsManager.NegotiatedProtocol,
+                CipherSuite = _tlsManager.NegotiatedCipherSuite,
+                Message = $"TLS握手成功 - 版本: {_tlsManager.NegotiatedProtocol}, 密码套件: {_tlsManager.NegotiatedCipherSuite}"
+            });
+
+            // 发送PBSZ 0命令
+            SendCommand(CommandBuilder.Pbsz(0));
+            var pbszResponse = ReadResponse();
+            if (pbszResponse.Code != 200)
+            {
+                CleanupConnection();
+                throw new IOException($"TLS通道协商未完成：PBSZ命令失败 ({pbszResponse.Code} {pbszResponse.Message})");
+            }
+
+            // 发送PROT P命令
+            SendCommand(CommandBuilder.ProtP());
+            var protResponse = ReadResponse();
+            if (protResponse.Code != 200)
+            {
+                CleanupConnection();
+                throw new IOException($"TLS通道协商未完成：PROT P命令失败 ({protResponse.Code} {protResponse.Message})");
+            }
+        }
+
+        /// <summary>
         /// 发送FTP命令到服务器并触发CommandSent事件
         /// </summary>
         private void SendCommand(string command)
@@ -454,6 +617,22 @@ namespace FtpClient.Protocol
             OnResponseReceived($"{response.Code} {response.Message}");
 
             return response;
+        }
+
+        /// <summary>
+        /// 获取数据连接流：FTPS模式下使用TLS包装，否则返回原始NetworkStream
+        /// </summary>
+        /// <param name="dataClient">已建立的数据连接TcpClient</param>
+        /// <returns>用于数据传输的Stream</returns>
+        /// <exception cref="AuthenticationException">数据连接TLS握手失败</exception>
+        internal Stream GetDataStream(TcpClient dataClient)
+        {
+            var networkStream = dataClient.GetStream();
+            if (Mode == ConnectionMode.ExplicitFtps && _tlsManager != null && _tlsManager.IsTlsActive)
+            {
+                return _tlsManager.WrapDataStream(networkStream, _host!);
+            }
+            return networkStream;
         }
 
         /// <summary>
@@ -560,6 +739,14 @@ namespace FtpClient.Protocol
             ResponseReceived?.Invoke(this, new FtpLogEventArgs { Message = message });
         }
 
+        /// <summary>
+        /// 触发TlsHandshakeCompleted事件
+        /// </summary>
+        private void OnTlsHandshakeCompleted(TlsHandshakeEventArgs args)
+        {
+            TlsHandshakeCompleted?.Invoke(this, args);
+        }
+
         #endregion
 
         #region IDisposable
@@ -578,6 +765,8 @@ namespace FtpClient.Protocol
                 {
                     _dataConnectionManager.CloseDataConnection();
                     _dataConnectionManager.Dispose();
+                    _tlsManager?.Dispose();
+                    _tlsManager = null;
                     CleanupConnection();
                 }
                 _disposed = true;

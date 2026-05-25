@@ -167,6 +167,43 @@ public class CommandBuilderTests
         Assert.Equal("APPE resume.dat\r\n", result);
     }
 
+    // ===== FTPS TLS命令：AUTH TLS、PBSZ、PROT P/C =====
+
+    [Fact]
+    public void AuthTls_ReturnsCorrectFormat()
+    {
+        string result = CommandBuilder.AuthTls();
+        Assert.Equal("AUTH TLS\r\n", result);
+    }
+
+    [Fact]
+    public void Pbsz_WithZero_ReturnsCorrectFormat()
+    {
+        string result = CommandBuilder.Pbsz(0);
+        Assert.Equal("PBSZ 0\r\n", result);
+    }
+
+    [Fact]
+    public void Pbsz_WithNonZeroValue_ReturnsCorrectFormat()
+    {
+        string result = CommandBuilder.Pbsz(1024);
+        Assert.Equal("PBSZ 1024\r\n", result);
+    }
+
+    [Fact]
+    public void ProtP_ReturnsCorrectFormat()
+    {
+        string result = CommandBuilder.ProtP();
+        Assert.Equal("PROT P\r\n", result);
+    }
+
+    [Fact]
+    public void ProtC_ReturnsCorrectFormat()
+    {
+        string result = CommandBuilder.ProtC();
+        Assert.Equal("PROT C\r\n", result);
+    }
+
     // ===== Task 2.5: CRLF结尾且长度不超过512字节验证 =====
 
     [Theory]
@@ -186,6 +223,10 @@ public class CommandBuilderTests
     [InlineData("SYST")]
     [InlineData("ABOR")]
     [InlineData("APPE file.txt")]
+    [InlineData("AUTH TLS")]
+    [InlineData("PBSZ 0")]
+    [InlineData("PROT P")]
+    [InlineData("PROT C")]
     public void AllCommands_EndWithCrlf(string _)
     {
         // Verify all commands from the builder end with CRLF
@@ -208,6 +249,10 @@ public class CommandBuilderTests
             CommandBuilder.Syst(),
             CommandBuilder.Abor(),
             CommandBuilder.Appe("file.txt"),
+            CommandBuilder.AuthTls(),
+            CommandBuilder.Pbsz(0),
+            CommandBuilder.ProtP(),
+            CommandBuilder.ProtC(),
         };
 
         foreach (var cmd in commands)
@@ -237,6 +282,10 @@ public class CommandBuilderTests
             CommandBuilder.Syst(),
             CommandBuilder.Abor(),
             CommandBuilder.Appe("somefile.txt"),
+            CommandBuilder.AuthTls(),
+            CommandBuilder.Pbsz(0),
+            CommandBuilder.ProtP(),
+            CommandBuilder.ProtC(),
         };
 
         foreach (var cmd in commands)
