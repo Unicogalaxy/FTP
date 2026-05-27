@@ -178,6 +178,61 @@ namespace FtpClient.Protocol
         }
 
         /// <summary>
+        /// 构造DELE命令 - 删除远程文件
+        /// </summary>
+        /// <exception cref="ArgumentException">filename 为 null 或空白时抛出</exception>
+        public static string Dele(string filename)
+        {
+            if (string.IsNullOrWhiteSpace(filename))
+                throw new ArgumentException("文件名不能为空", nameof(filename));
+            return BuildCommand("DELE", filename);
+        }
+
+        /// <summary>
+        /// 构造RMD命令 - 删除远程目录
+        /// </summary>
+        /// <exception cref="ArgumentException">directory 为 null 或空白时抛出</exception>
+        public static string Rmd(string directory)
+        {
+            if (string.IsNullOrWhiteSpace(directory))
+                throw new ArgumentException("目录名不能为空", nameof(directory));
+            return BuildCommand("RMD", directory);
+        }
+
+        /// <summary>
+        /// 构造MKD命令 - 创建远程目录
+        /// </summary>
+        /// <exception cref="ArgumentException">directory 为 null 或空白时抛出</exception>
+        public static string Mkd(string directory)
+        {
+            if (string.IsNullOrWhiteSpace(directory))
+                throw new ArgumentException("目录名不能为空", nameof(directory));
+            return BuildCommand("MKD", directory);
+        }
+
+        /// <summary>
+        /// 构造RNFR命令 - 重命名源路径
+        /// </summary>
+        /// <exception cref="ArgumentException">fromPath 为 null 或空白时抛出</exception>
+        public static string Rnfr(string fromPath)
+        {
+            if (string.IsNullOrWhiteSpace(fromPath))
+                throw new ArgumentException("源路径不能为空", nameof(fromPath));
+            return BuildCommand("RNFR", fromPath);
+        }
+
+        /// <summary>
+        /// 构造RNTO命令 - 重命名目标路径
+        /// </summary>
+        /// <exception cref="ArgumentException">toPath 为 null 或空白时抛出</exception>
+        public static string Rnto(string toPath)
+        {
+            if (string.IsNullOrWhiteSpace(toPath))
+                throw new ArgumentException("目标路径不能为空", nameof(toPath));
+            return BuildCommand("RNTO", toPath);
+        }
+
+        /// <summary>
         /// 构造无参数FTP命令
         /// </summary>
         private static string BuildCommand(string command)

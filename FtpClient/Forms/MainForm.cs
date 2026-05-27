@@ -14,8 +14,14 @@ namespace FtpClient.Forms
         // === 业务逻辑字段 ===
         private FtpClientCore? _ftpClient;
         private TransferManager _transferManager = null!;
+        private RemoteFileManager? _remoteFileManager;
+        private BatchTransferManager? _batchTransferManager;
         private ResumeManager? _resumeManager;
         private DatabaseManager? _dbManager;
+        private ConnectionBookmarkManager _bookmarkManager = null!;
+        private ContextMenuManager _contextMenuManager = null!;
+        private DragDropHandler? _dragDropHandler;
+        private NotificationManager? _notificationManager;
         private string _currentLocalPath = Environment.GetFolderPath(Environment.SpecialFolder.Desktop);
         private string _currentRemotePath = "/";
 
@@ -34,6 +40,12 @@ namespace FtpClient.Forms
         private ComboBox _cmbConnectionMode = null!;
         private CheckBox _chkAcceptSelfSigned = null!;
         private Label _lblEncryptionStatus = null!;
+
+        // === 书签/历史控件 ===
+        private ComboBox _cmbBookmarks = null!;
+        private Button _btnSaveBookmark = null!;
+        private ComboBox _cmbHistory = null!;
+        private ContextMenuStrip _bookmarkContextMenu = null!;
 
         // === 左侧本地文件面板控件 ===
         private Label _lblLocalTitle = null!;
@@ -153,7 +165,7 @@ namespace FtpClient.Forms
             _connectionPanel = new Panel
             {
                 Dock = DockStyle.Top,
-                Height = 45,
+                Height = 80,
                 Padding = new Padding(5)
             };
 
@@ -206,6 +218,41 @@ namespace FtpClient.Forms
                 _cmbConnectionMode, _chkAcceptSelfSigned, _lblEncryptionStatus
             });
 
+            // === 书签/历史控件（第二行） ===
+            var _lblBookmark = new Label { Text = "书签:", AutoSize = true, Location = new Point(8, 49) };
+            _cmbBookmarks = new ComboBox
+            {
+                Location = new Point(50, 45),
+                Width = 160,
+                DropDownStyle = ComboBoxStyle.DropDownList
+            };
+            _btnSaveBookmark = new Button
+            {
+                Text = "保存书签",
+                Location = new Point(216, 44),
+                Width = 70,
+                Height = 24
+            };
+            var _lblHistory = new Label { Text = "历史:", AutoSize = true, Location = new Point(296, 49) };
+            _cmbHistory = new ComboBox
+            {
+                Location = new Point(338, 45),
+                Width = 200,
+                DropDownStyle = ComboBoxStyle.DropDownList
+            };
+
+            // 书签右键菜单
+            _bookmarkContextMenu = new ContextMenuStrip();
+            var deleteBookmarkItem = new ToolStripMenuItem("删除书签");
+            deleteBookmarkItem.Click += DeleteBookmarkMenuItem_Click;
+            _bookmarkContextMenu.Items.Add(deleteBookmarkItem);
+            _cmbBookmarks.ContextMenuStrip = _bookmarkContextMenu;
+
+            _connectionPanel.Controls.AddRange(new Control[]
+            {
+                _lblBookmark, _cmbBookmarks, _btnSaveBookmark, _lblHistory, _cmbHistory
+            });
+
             // === 主体区域：使用SplitContainer分上下两部分 ===
             var mainSplitter = new SplitContainer
             {
@@ -255,7 +302,8 @@ namespace FtpClient.Forms
                 Dock = DockStyle.Fill,
                 View = View.Details,
                 FullRowSelect = true,
-                GridLines = true
+                GridLines = true,
+                MultiSelect = true
             };
             _lvLocal.Columns.Add("文件名", 200);
             _lvLocal.Columns.Add("大小", 80, HorizontalAlignment.Right);
@@ -320,7 +368,8 @@ namespace FtpClient.Forms
                 Dock = DockStyle.Fill,
                 View = View.Details,
                 FullRowSelect = true,
-                GridLines = true
+                GridLines = true,
+                MultiSelect = true
             };
             _lvRemote.Columns.Add("文件名", 200);
             _lvRemote.Columns.Add("大小", 80, HorizontalAlignment.Right);
@@ -417,6 +466,14 @@ namespace FtpClient.Forms
         {
             _transferManager = new TransferManager();
 
+            // 初始化书签管理器
+            string bookmarkConfigPath = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+                "FtpClient", "connections.json");
+            _bookmarkManager = new ConnectionBookmarkManager(bookmarkConfigPath);
+            RefreshBookmarkDropdown();
+            RefreshHistoryDropdown();
+
             try
             {
                 string configPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "appsettings.json");
@@ -453,6 +510,29 @@ namespace FtpClient.Forms
 
             // 加载TLS配置并应用到GUI控件
             LoadTlsSettings();
+
+            // 初始化右键上下文菜单管理器
+            _contextMenuManager = new ContextMenuManager(_lvRemote);
+            _contextMenuManager.IsConnected = () => _ftpClient != null;
+            _contextMenuManager.Initialize();
+            _contextMenuManager.OpenDirectoryRequested += ContextMenu_OpenDirectoryRequested;
+            _contextMenuManager.DownloadRequested += ContextMenu_DownloadRequested;
+            _contextMenuManager.RenameRequested += ContextMenu_RenameRequested;
+            _contextMenuManager.DeleteRequested += ContextMenu_DeleteRequested;
+            _contextMenuManager.CreateDirectoryRequested += ContextMenu_CreateDirectoryRequested;
+            _contextMenuManager.RefreshRequested += ContextMenu_RefreshRequested;
+
+            // 初始化拖拽处理器
+            _dragDropHandler = new DragDropHandler(_lvLocal, _lvRemote);
+            _dragDropHandler.IsConnected = () => _ftpClient?.State == FtpConnectionState.Authenticated
+                                                || _ftpClient?.State == FtpConnectionState.Transferring;
+            _dragDropHandler.Initialize();
+            _dragDropHandler.UploadRequested += DragDrop_UploadRequested;
+            _dragDropHandler.DownloadRequested += DragDrop_DownloadRequested;
+
+            // 初始化通知管理器
+            _notificationManager = new NotificationManager(this);
+            _transferManager.TransferCompleted += NotificationManager_TransferCompleted;
         }
 
         /// <summary>
@@ -554,17 +634,26 @@ namespace FtpClient.Forms
             _btnLocalGo.Click += BtnLocalGo_Click;
             _btnLocalUp.Click += BtnLocalUp_Click;
             _lvLocal.DoubleClick += LvLocal_DoubleClick;
+            _lvLocal.SelectedIndexChanged += LvLocal_SelectedIndexChanged;
             _btnRemoteUp.Click += BtnRemoteUp_Click;
             _lvRemote.DoubleClick += LvRemote_DoubleClick;
+            _lvRemote.SelectedIndexChanged += LvRemote_SelectedIndexChanged;
             _btnDownload.Click += BtnDownload_Click;
             _btnUpload.Click += BtnUpload_Click;
             _btnCancel.Click += BtnCancel_Click;
             _btnResume.Click += BtnResume_Click;
             _chkAcceptSelfSigned.CheckedChanged += ChkAcceptSelfSigned_CheckedChanged;
 
+            // 书签/历史事件
+            _cmbBookmarks.SelectedIndexChanged += CmbBookmarks_SelectedIndexChanged;
+            _cmbHistory.SelectedIndexChanged += CmbHistory_SelectedIndexChanged;
+            _btnSaveBookmark.Click += BtnSaveBookmark_Click;
+
             _transferManager.ProgressChanged += TransferManager_ProgressChanged;
             _transferManager.TransferCompleted += TransferManager_TransferCompleted;
             _transferManager.TransferError += TransferManager_TransferError;
+
+            this.FormClosing += MainForm_FormClosing;
         }
 
         #endregion
@@ -650,7 +739,15 @@ namespace FtpClient.Forms
                     _resumeManager.Username = username;
                 }
 
+                // 初始化远程文件管理器和批量传输管理器
+                _remoteFileManager = new RemoteFileManager(_ftpClient);
+                _batchTransferManager = new BatchTransferManager(_ftpClient, _transferManager, _remoteFileManager);
+
                 SetConnectedState(true);
+
+                // 记录连接历史
+                _bookmarkManager.RecordConnection(host, port, username, connectionMode);
+                RefreshHistoryDropdown();
 
                 // 若FTPS模式连接成功，显示加密状态标签
                 if (connectionMode == ConnectionMode.ExplicitFtps && _ftpClient.IsTlsActive)
@@ -726,6 +823,8 @@ namespace FtpClient.Forms
             {
                 _ftpClient?.Dispose();
                 _ftpClient = null;
+                _batchTransferManager = null;
+                _remoteFileManager = null;
                 SetConnectedState(false);
                 _lvRemote.Items.Clear();
                 _lblRemotePath.Text = "/";
@@ -734,6 +833,41 @@ namespace FtpClient.Forms
                 _lblEncryptionStatus.Visible = false;
                 _lblEncryptionStatus.Text = "";
             }
+        }
+
+        /// <summary>
+        /// 窗口关闭事件 - 保存所有活跃传输任务的进度到数据库，以便下次恢复
+        /// </summary>
+        private void MainForm_FormClosing(object? sender, FormClosingEventArgs e)
+        {
+            // 保存所有正在传输或等待中的任务进度
+            if (_resumeManager != null)
+            {
+                var activeTasks = _transferManager.ActiveTasks;
+                foreach (var task in activeTasks)
+                {
+                    if (task.Status == TransferStatus.Transferring || task.Status == TransferStatus.Waiting)
+                    {
+                        try
+                        {
+                            task.Status = TransferStatus.Interrupted;
+                            _resumeManager.SaveProgress(task);
+                        }
+                        catch { }
+                    }
+                }
+            }
+
+            // 断开FTP连接
+            try
+            {
+                _ftpClient?.Disconnect();
+                _ftpClient?.Dispose();
+            }
+            catch { }
+
+            _dbManager?.Dispose();
+            _notificationManager?.Dispose();
         }
 
         #endregion
@@ -875,34 +1009,229 @@ namespace FtpClient.Forms
             }
         }
 
+        /// <summary>
+        /// 后台线程安全版本的远程列表刷新，通过 CommandLock 排队等待传输完成，
+        /// 然后将结果投递到 UI 线程更新显示。不会阻塞 UI 线程。
+        /// </summary>
+        private void RefreshRemoteListAsync()
+        {
+            if (_ftpClient == null) return;
+
+            try
+            {
+                var path = _ftpClient.GetCurrentDirectory();
+                var files = _ftpClient.ListDirectory();
+
+                BeginInvoke(() =>
+                {
+                    _currentRemotePath = path;
+                    _lblRemotePath.Text = _currentRemotePath;
+                    _lvRemote.Items.Clear();
+
+                    foreach (var file in files)
+                    {
+                        var item = new ListViewItem(file.Name);
+                        item.SubItems.Add(file.IsDirectory ? "<目录>" : FormatFileSize(file.Size));
+                        item.SubItems.Add(file.LastModified.ToString("yyyy-MM-dd HH:mm"));
+                        item.Tag = file;
+                        _lvRemote.Items.Add(item);
+                    }
+                });
+            }
+            catch
+            {
+                // 后台刷新失败时静默处理，不弹窗
+            }
+        }
+
         #endregion
 
         #region 下载/上传 (Task 11.4, 11.5)
 
-        private void BtnDownload_Click(object? sender, EventArgs e)
+        private void LvLocal_SelectedIndexChanged(object? sender, EventArgs e)
         {
-            if (_lvRemote.SelectedItems.Count == 0 || _ftpClient == null) return;
-            var item = _lvRemote.SelectedItems[0];
-            if (item.SubItems[1].Text == "<目录>") return;
-
-            string remotePath = item.Text;
-            string localPath = Path.Combine(_currentLocalPath, remotePath);
-
-            var task = _transferManager.StartDownload(_ftpClient, remotePath, localPath);
-            AddTransferQueueItem(task);
+            UpdateSelectionStatus(_lvLocal, "本地");
         }
 
-        private void BtnUpload_Click(object? sender, EventArgs e)
+        private void LvRemote_SelectedIndexChanged(object? sender, EventArgs e)
         {
-            if (_lvLocal.SelectedItems.Count == 0 || _ftpClient == null) return;
-            var item = _lvLocal.SelectedItems[0];
-            if (item.SubItems[1].Text == "<目录>") return;
+            UpdateSelectionStatus(_lvRemote, "远程");
+        }
 
-            string localPath = Path.Combine(_currentLocalPath, item.Text);
-            string remotePath = item.Text;
+        /// <summary>
+        /// 更新状态栏显示选中文件数量和总大小
+        /// </summary>
+        private void UpdateSelectionStatus(ListView listView, string panelName)
+        {
+            if (listView.SelectedItems.Count == 0)
+            {
+                // 重置面板标题
+                if (panelName == "本地")
+                    _lblLocalTitle.Text = "本地文件";
+                else
+                    _lblRemoteTitle.Text = "远程文件";
+                return;
+            }
 
-            var task = _transferManager.StartUpload(_ftpClient, localPath, remotePath);
-            AddTransferQueueItem(task);
+            int count = listView.SelectedItems.Count;
+            long totalSize = 0;
+
+            foreach (ListViewItem item in listView.SelectedItems)
+            {
+                // 目录计 0 字节
+                if (item.SubItems[1].Text == "<目录>")
+                    continue;
+
+                // 尝试从 Tag 获取文件大小（远程面板）
+                if (item.Tag is FtpFileInfo fileInfo && !fileInfo.IsDirectory)
+                {
+                    totalSize += fileInfo.Size;
+                }
+                else
+                {
+                    // 本地面板 - 从文件系统获取大小
+                    string fullPath = Path.Combine(_currentLocalPath, item.Text);
+                    if (File.Exists(fullPath))
+                    {
+                        try
+                        {
+                            totalSize += new FileInfo(fullPath).Length;
+                        }
+                        catch { }
+                    }
+                }
+            }
+
+            string sizeText = NotificationManager.FormatFileSize(totalSize);
+            if (panelName == "本地")
+                _lblLocalTitle.Text = $"本地文件 - {count} 项已选中, 总大小: {sizeText}";
+            else
+                _lblRemoteTitle.Text = $"远程文件 - {count} 项已选中, 总大小: {sizeText}";
+        }
+
+        private async void BtnDownload_Click(object? sender, EventArgs e)
+        {
+            if (_ftpClient == null) return;
+
+            if (_lvRemote.SelectedItems.Count == 0)
+            {
+                MessageBox.Show("请先选择要下载的文件。", "提示", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+
+            // 构建 RemoteFileEntry 列表
+            var entries = new List<RemoteFileEntry>();
+            foreach (ListViewItem item in _lvRemote.SelectedItems)
+            {
+                var fileInfo = item.Tag as FtpFileInfo;
+                string remotePath = _currentRemotePath.TrimEnd('/') + "/" + item.Text;
+
+                entries.Add(new RemoteFileEntry
+                {
+                    FullPath = remotePath,
+                    RelativePath = item.Text,
+                    IsDirectory = fileInfo?.IsDirectory ?? (item.SubItems[1].Text == "<目录>"),
+                    Size = fileInfo?.Size ?? 0,
+                    Depth = 0
+                });
+            }
+
+            // 使用 BatchTransferManager 进行批量下载
+            if (_batchTransferManager != null)
+            {
+                try
+                {
+                    _btnDownload.Enabled = false;
+                    _btnUpload.Enabled = false;
+                    AppendLog($"开始批量下载 {entries.Count} 个项目...");
+
+                    var result = await _batchTransferManager.StartBatchDownloadAsync(entries, _currentLocalPath);
+
+                    AppendLog($"批量下载完成: 成功 {result.SuccessCount}, 失败 {result.FailedCount}");
+                    RefreshLocalList();
+                }
+                catch (Exception ex)
+                {
+                    AppendLog($"批量下载错误: {ex.Message}");
+                    MessageBox.Show($"批量下载失败: {ex.Message}", "错误", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                }
+                finally
+                {
+                    _btnDownload.Enabled = true;
+                    _btnUpload.Enabled = true;
+                }
+            }
+            else
+            {
+                // 回退到单文件下载（BatchTransferManager 未初始化时）
+                var item = _lvRemote.SelectedItems[0];
+                if (item.SubItems[1].Text == "<目录>") return;
+
+                string remotePath = item.Text;
+                string localPath = Path.Combine(_currentLocalPath, remotePath);
+
+                var task = _transferManager.StartDownload(_ftpClient, remotePath, localPath);
+                AddTransferQueueItem(task);
+            }
+        }
+
+        private async void BtnUpload_Click(object? sender, EventArgs e)
+        {
+            if (_ftpClient == null) return;
+
+            if (_lvLocal.SelectedItems.Count == 0)
+            {
+                MessageBox.Show("请先选择要上传的文件。", "提示", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+
+            // 收集本地文件路径列表
+            var localPaths = new List<string>();
+            foreach (ListViewItem item in _lvLocal.SelectedItems)
+            {
+                string fullPath = Path.Combine(_currentLocalPath, item.Text);
+                localPaths.Add(fullPath);
+            }
+
+            // 使用 BatchTransferManager 进行批量上传
+            if (_batchTransferManager != null)
+            {
+                try
+                {
+                    _btnUpload.Enabled = false;
+                    _btnDownload.Enabled = false;
+                    AppendLog($"开始批量上传 {localPaths.Count} 个项目...");
+
+                    var result = await _batchTransferManager.StartBatchUploadAsync(localPaths, _currentRemotePath);
+
+                    AppendLog($"批量上传完成: 成功 {result.SuccessCount}, 失败 {result.FailedCount}");
+
+                    // 上传完成后刷新远程文件列表
+                    RefreshRemoteList();
+                }
+                catch (Exception ex)
+                {
+                    AppendLog($"批量上传错误: {ex.Message}");
+                    MessageBox.Show($"批量上传失败: {ex.Message}", "错误", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                }
+                finally
+                {
+                    _btnUpload.Enabled = true;
+                    _btnDownload.Enabled = true;
+                }
+            }
+            else
+            {
+                // 回退到单文件上传（BatchTransferManager 未初始化时）
+                var item = _lvLocal.SelectedItems[0];
+                if (item.SubItems[1].Text == "<目录>") return;
+
+                string localPath = Path.Combine(_currentLocalPath, item.Text);
+                string remotePath = item.Text;
+
+                var task = _transferManager.StartUpload(_ftpClient, localPath, remotePath);
+                AddTransferQueueItem(task);
+            }
         }
 
         #endregion
@@ -934,10 +1263,30 @@ namespace FtpClient.Forms
                     return;
                 }
 
-                // Resume the first interrupted record
-                var record = records[0];
-                var task = _resumeManager.ResumeTransfer(record, _ftpClient, _transferManager);
-                AddTransferQueueItem(task);
+                // 恢复所有中断的任务
+                int resumed = 0;
+                foreach (var record in records)
+                {
+                    try
+                    {
+                        var task = _resumeManager.ResumeTransfer(record, _ftpClient, _transferManager);
+                        AddTransferQueueItem(task);
+                        resumed++;
+                    }
+                    catch (Exception ex)
+                    {
+                        AppendLog($"恢复任务失败 ({Path.GetFileName(record.LocalFilePath)}): {ex.Message}");
+                    }
+                }
+
+                if (resumed > 0)
+                {
+                    AppendLog($"已恢复 {resumed} 个传输任务。");
+                }
+                else
+                {
+                    MessageBox.Show("所有任务恢复失败，请查看日志。", "错误", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                }
             }
             catch (Exception ex)
             {
@@ -953,7 +1302,7 @@ namespace FtpClient.Forms
         {
             if (InvokeRequired)
             {
-                Invoke(() => UpdateTransferQueueItem(e.Task));
+                BeginInvoke(() => UpdateTransferQueueItem(e.Task));
             }
             else
             {
@@ -965,11 +1314,10 @@ namespace FtpClient.Forms
         {
             if (InvokeRequired)
             {
-                Invoke(() =>
+                BeginInvoke(() =>
                 {
                     UpdateTransferQueueItem(e.Task);
                     RefreshLocalList();
-                    if (_ftpClient != null) RefreshRemoteList();
                 });
             }
             else
@@ -977,13 +1325,26 @@ namespace FtpClient.Forms
                 UpdateTransferQueueItem(e.Task);
                 RefreshLocalList();
             }
+
+            // 在后台线程刷新远程列表，避免阻塞 UI 和占用 CommandLock
+            if (_ftpClient != null)
+            {
+                Task.Run(() =>
+                {
+                    try
+                    {
+                        RefreshRemoteListAsync();
+                    }
+                    catch { }
+                });
+            }
         }
 
         private void TransferManager_TransferError(object? sender, TransferErrorEventArgs e)
         {
             if (InvokeRequired)
             {
-                Invoke(() =>
+                BeginInvoke(() =>
                 {
                     UpdateTransferQueueItem(e.Task);
                     _resumeManager?.SaveProgress(e.Task);
@@ -1016,7 +1377,17 @@ namespace FtpClient.Forms
                 {
                     double percent = task.TotalBytes > 0 ? (double)task.TransferredBytes / task.TotalBytes * 100 : 0;
                     item.SubItems[2].Text = $"{percent:F1}%";
-                    item.SubItems[3].Text = FormatSpeed(task.SpeedBytesPerSecond);
+
+                    // 完成后显示平均速度，传输中显示实时速度
+                    if (task.Status == TransferStatus.Completed)
+                    {
+                        item.SubItems[3].Text = FormatSpeed(task.AverageSpeedBytesPerSecond);
+                    }
+                    else
+                    {
+                        item.SubItems[3].Text = FormatSpeed(task.SpeedBytesPerSecond);
+                    }
+
                     item.SubItems[4].Text = task.Status switch
                     {
                         TransferStatus.Waiting => "等待中",
@@ -1062,6 +1433,595 @@ namespace FtpClient.Forms
                 _rtbLog.Select(0, _rtbLog.GetFirstCharIndexFromLine(100));
                 _rtbLog.SelectedText = "";
             }
+        }
+
+        #endregion
+
+        #region 书签/历史管理 (Task 9.1)
+
+        /// <summary>
+        /// 刷新书签下拉列表
+        /// </summary>
+        private void RefreshBookmarkDropdown()
+        {
+            _cmbBookmarks.SelectedIndexChanged -= CmbBookmarks_SelectedIndexChanged;
+            _cmbBookmarks.Items.Clear();
+            var bookmarks = _bookmarkManager.GetBookmarks();
+            foreach (var bm in bookmarks)
+            {
+                _cmbBookmarks.Items.Add(bm.Name);
+            }
+            _cmbBookmarks.SelectedIndex = -1;
+            _cmbBookmarks.SelectedIndexChanged += CmbBookmarks_SelectedIndexChanged;
+        }
+
+        /// <summary>
+        /// 刷新历史下拉列表
+        /// </summary>
+        private void RefreshHistoryDropdown()
+        {
+            _cmbHistory.SelectedIndexChanged -= CmbHistory_SelectedIndexChanged;
+            _cmbHistory.Items.Clear();
+            var history = _bookmarkManager.GetHistory();
+            foreach (var entry in history)
+            {
+                _cmbHistory.Items.Add(entry.DisplayText);
+            }
+            _cmbHistory.SelectedIndex = -1;
+            _cmbHistory.SelectedIndexChanged += CmbHistory_SelectedIndexChanged;
+        }
+
+        /// <summary>
+        /// 选择书签时自动填充连接字段
+        /// </summary>
+        private void CmbBookmarks_SelectedIndexChanged(object? sender, EventArgs e)
+        {
+            if (_cmbBookmarks.SelectedIndex < 0) return;
+
+            string name = _cmbBookmarks.SelectedItem?.ToString() ?? "";
+            var bookmark = _bookmarkManager.GetBookmarkByName(name);
+            if (bookmark == null) return;
+
+            _txtHost.Text = bookmark.Host;
+            _txtPort.Text = bookmark.Port.ToString();
+            _txtUsername.Text = bookmark.Username;
+            _txtPassword.Text = "";
+            _cmbConnectionMode.SelectedIndex = bookmark.Mode == ConnectionMode.ExplicitFtps ? 1 : 0;
+        }
+
+        /// <summary>
+        /// 选择历史时自动填充连接字段
+        /// </summary>
+        private void CmbHistory_SelectedIndexChanged(object? sender, EventArgs e)
+        {
+            if (_cmbHistory.SelectedIndex < 0) return;
+
+            var history = _bookmarkManager.GetHistory();
+            if (_cmbHistory.SelectedIndex >= history.Count) return;
+
+            var entry = history[_cmbHistory.SelectedIndex];
+            _txtHost.Text = entry.Host;
+            _txtPort.Text = entry.Port.ToString();
+            _txtUsername.Text = entry.Username;
+            _txtPassword.Text = "";
+            _cmbConnectionMode.SelectedIndex = entry.Mode == ConnectionMode.ExplicitFtps ? 1 : 0;
+        }
+
+        /// <summary>
+        /// 保存书签按钮点击
+        /// </summary>
+        private void BtnSaveBookmark_Click(object? sender, EventArgs e)
+        {
+            string host = _txtHost.Text.Trim();
+            if (string.IsNullOrEmpty(host))
+            {
+                MessageBox.Show("请先输入服务器地址。", "提示", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+
+            // 弹出输入框要求输入书签名称
+            string? bookmarkName = ShowInputDialog("保存书签", "请输入书签名称（最多50字符）:", "");
+            if (string.IsNullOrWhiteSpace(bookmarkName)) return;
+
+            if (bookmarkName.Length > 50)
+            {
+                bookmarkName = bookmarkName.Substring(0, 50);
+            }
+
+            // 检查重复
+            bool overwrite = false;
+            if (_bookmarkManager.BookmarkExists(bookmarkName))
+            {
+                var result = MessageBox.Show(
+                    $"书签\u201C{bookmarkName}\u201D已存在，是否覆盖？",
+                    "确认覆盖",
+                    MessageBoxButtons.YesNo,
+                    MessageBoxIcon.Question);
+                if (result != DialogResult.Yes) return;
+                overwrite = true;
+            }
+
+            if (!int.TryParse(_txtPort.Text, out int port)) port = 21;
+            var mode = _cmbConnectionMode.SelectedIndex == 1
+                ? ConnectionMode.ExplicitFtps
+                : ConnectionMode.PlainFtp;
+
+            var bookmark = new ConnectionBookmark
+            {
+                Name = bookmarkName,
+                Host = host,
+                Port = port,
+                Username = _txtUsername.Text,
+                Mode = mode
+            };
+
+            if (_bookmarkManager.SaveBookmark(bookmark, overwrite))
+            {
+                RefreshBookmarkDropdown();
+                AppendLog($"书签已保存: {bookmarkName}");
+            }
+            else
+            {
+                MessageBox.Show("保存书签失败，可能已达上限（50条）。", "错误", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
+        }
+
+        /// <summary>
+        /// 删除书签右键菜单点击
+        /// </summary>
+        private void DeleteBookmarkMenuItem_Click(object? sender, EventArgs e)
+        {
+            if (_cmbBookmarks.SelectedIndex < 0)
+            {
+                MessageBox.Show("请先选择要删除的书签。", "提示", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+
+            string name = _cmbBookmarks.SelectedItem?.ToString() ?? "";
+            var result = MessageBox.Show(
+                $"确定要删除书签\u201C{name}\u201D吗？",
+                "确认删除",
+                MessageBoxButtons.YesNo,
+                MessageBoxIcon.Question);
+
+            if (result == DialogResult.Yes)
+            {
+                _bookmarkManager.DeleteBookmark(name);
+                RefreshBookmarkDropdown();
+                AppendLog($"书签已删除: {name}");
+            }
+        }
+
+        /// <summary>
+        /// 简单输入对话框
+        /// </summary>
+        private static string? ShowInputDialog(string title, string prompt, string defaultValue)
+        {
+            using var form = new Form
+            {
+                Text = title,
+                Width = 350,
+                Height = 160,
+                FormBorderStyle = FormBorderStyle.FixedDialog,
+                StartPosition = FormStartPosition.CenterParent,
+                MaximizeBox = false,
+                MinimizeBox = false
+            };
+
+            var lblPrompt = new Label { Text = prompt, Left = 10, Top = 15, Width = 320, AutoSize = true };
+            var txtInput = new TextBox { Left = 10, Top = 40, Width = 310, Text = defaultValue, MaxLength = 50 };
+            var btnOk = new Button { Text = "确定", Left = 160, Top = 80, Width = 75, DialogResult = DialogResult.OK };
+            var btnCancel = new Button { Text = "取消", Left = 245, Top = 80, Width = 75, DialogResult = DialogResult.Cancel };
+
+            form.Controls.AddRange(new Control[] { lblPrompt, txtInput, btnOk, btnCancel });
+            form.AcceptButton = btnOk;
+            form.CancelButton = btnCancel;
+
+            return form.ShowDialog() == DialogResult.OK ? txtInput.Text.Trim() : null;
+        }
+
+        #endregion
+
+        #region 远程文件管理操作 (Task 10.2)
+
+        /// <summary>
+        /// 打开目录 - 进入选中的远程目录
+        /// </summary>
+        private void ContextMenu_OpenDirectoryRequested(object? sender, EventArgs e)
+        {
+            if (_lvRemote.SelectedItems.Count == 0 || _ftpClient == null) return;
+            var item = _lvRemote.SelectedItems[0];
+
+            if (item.SubItems[1].Text == "<目录>")
+            {
+                try
+                {
+                    _ftpClient.ChangeDirectory(item.Text);
+                    RefreshRemoteList();
+                }
+                catch (Exception ex)
+                {
+                    AppendLog($"打开目录错误: {ex.Message}");
+                }
+            }
+        }
+
+        /// <summary>
+        /// 下载请求 - 触发选中项的下载
+        /// </summary>
+        private void ContextMenu_DownloadRequested(object? sender, string itemName)
+        {
+            if (_ftpClient == null) return;
+
+            string localPath = Path.Combine(_currentLocalPath, itemName);
+            var task = _transferManager.StartDownload(_ftpClient, itemName, localPath);
+            AddTransferQueueItem(task);
+        }
+
+        /// <summary>
+        /// 重命名请求 - 弹出重命名对话框并执行重命名
+        /// </summary>
+        private void ContextMenu_RenameRequested(object? sender, string itemName)
+        {
+            if (_ftpClient == null || _remoteFileManager == null) return;
+
+            string? newName = ShowValidatedInputDialog("重命名", "请输入新名称:", itemName);
+            if (newName == null) return;
+
+            string currentPath = _currentRemotePath.EndsWith("/")
+                ? _currentRemotePath + itemName
+                : _currentRemotePath + "/" + itemName;
+            string newPath = _currentRemotePath.EndsWith("/")
+                ? _currentRemotePath + newName
+                : _currentRemotePath + "/" + newName;
+
+            try
+            {
+                var result = _remoteFileManager.Rename(currentPath, newPath);
+                if (result.Success)
+                {
+                    AppendLog($"重命名成功: {itemName} → {newName}");
+                    RefreshRemoteList();
+                }
+                else
+                {
+                    AppendLog($"重命名失败: {itemName}, 响应码: {result.ResponseCode}, {result.Message}");
+                    MessageBox.Show($"重命名失败: {result.Message}", "错误", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                }
+            }
+            catch (Exception ex)
+            {
+                AppendLog($"重命名错误: {ex.Message}");
+                MessageBox.Show($"重命名错误: {ex.Message}", "错误", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
+        }
+
+        /// <summary>
+        /// 删除请求 - 弹出确认对话框并执行删除
+        /// </summary>
+        private void ContextMenu_DeleteRequested(object? sender, string itemName)
+        {
+            if (_ftpClient == null || _remoteFileManager == null) return;
+
+            // 判断选中项是文件还是目录
+            bool isDirectory = false;
+            if (_lvRemote.SelectedItems.Count > 0)
+            {
+                var selectedItem = _lvRemote.SelectedItems[0];
+                var fileInfo = selectedItem.Tag as FtpFileInfo;
+                isDirectory = fileInfo?.IsDirectory ?? (selectedItem.SubItems[1].Text == "<目录>");
+            }
+
+            string typeText = isDirectory ? "目录" : "文件";
+            string warningText = isDirectory
+                ? $"确认删除目录 '{itemName}'？\n\n警告：此操作将递归删除目录内所有内容！"
+                : $"确认删除文件 '{itemName}'？";
+
+            var dialogResult = MessageBox.Show(
+                warningText,
+                $"确认删除{typeText}",
+                MessageBoxButtons.YesNo,
+                MessageBoxIcon.Warning);
+
+            if (dialogResult != DialogResult.Yes) return;
+
+            try
+            {
+                RemoteOperationResult result;
+                if (isDirectory)
+                {
+                    result = _remoteFileManager.DeleteDirectoryRecursive(
+                        _currentRemotePath.EndsWith("/")
+                            ? _currentRemotePath + itemName
+                            : _currentRemotePath + "/" + itemName);
+                }
+                else
+                {
+                    result = _remoteFileManager.DeleteFile(
+                        _currentRemotePath.EndsWith("/")
+                            ? _currentRemotePath + itemName
+                            : _currentRemotePath + "/" + itemName);
+                }
+
+                if (result.Success)
+                {
+                    AppendLog($"删除成功: {itemName}");
+                    RefreshRemoteList();
+                }
+                else
+                {
+                    AppendLog($"删除失败: {itemName}, 响应码: {result.ResponseCode}, {result.Message}");
+                    MessageBox.Show($"删除失败: {result.Message}", "错误", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                    RefreshRemoteList();
+                }
+            }
+            catch (Exception ex)
+            {
+                AppendLog($"删除错误: {ex.Message}");
+                MessageBox.Show($"删除错误: {ex.Message}", "错误", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                RefreshRemoteList();
+            }
+        }
+
+        /// <summary>
+        /// 新建文件夹请求 - 弹出输入对话框并创建目录
+        /// </summary>
+        private void ContextMenu_CreateDirectoryRequested(object? sender, EventArgs e)
+        {
+            if (_ftpClient == null || _remoteFileManager == null) return;
+
+            string? dirName = ShowValidatedInputDialog("新建文件夹", "请输入文件夹名称:", "");
+            if (dirName == null) return;
+
+            string remotePath = _currentRemotePath.EndsWith("/")
+                ? _currentRemotePath + dirName
+                : _currentRemotePath + "/" + dirName;
+
+            try
+            {
+                var result = _remoteFileManager.CreateDirectory(remotePath);
+                if (result.Success)
+                {
+                    AppendLog($"创建目录成功: {dirName}");
+                    RefreshRemoteList();
+                }
+                else
+                {
+                    AppendLog($"创建目录失败: {dirName}, 响应码: {result.ResponseCode}, {result.Message}");
+                    MessageBox.Show($"创建目录失败: {result.Message}", "错误", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                }
+            }
+            catch (Exception ex)
+            {
+                AppendLog($"创建目录错误: {ex.Message}");
+                MessageBox.Show($"创建目录错误: {ex.Message}", "错误", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
+        }
+
+        /// <summary>
+        /// 刷新请求 - 刷新远程文件列表
+        /// </summary>
+        private void ContextMenu_RefreshRequested(object? sender, EventArgs e)
+        {
+            RefreshRemoteList();
+        }
+
+        /// <summary>
+        /// 带验证的输入对话框 - 名称不能为空且不能包含 / 或 \ 字符
+        /// 验证失败时保持对话框打开
+        /// </summary>
+        /// <returns>通过验证的输入值，取消时返回 null</returns>
+        private static string? ShowValidatedInputDialog(string title, string prompt, string defaultValue)
+        {
+            using var form = new Form
+            {
+                Text = title,
+                Width = 380,
+                Height = 180,
+                FormBorderStyle = FormBorderStyle.FixedDialog,
+                StartPosition = FormStartPosition.CenterParent,
+                MaximizeBox = false,
+                MinimizeBox = false
+            };
+
+            var lblPrompt = new Label { Text = prompt, Left = 10, Top = 15, Width = 340, AutoSize = true };
+            var txtInput = new TextBox { Left = 10, Top = 40, Width = 340, Text = defaultValue };
+            var lblError = new Label
+            {
+                Left = 10,
+                Top = 68,
+                Width = 340,
+                Height = 20,
+                ForeColor = Color.Red,
+                Text = "",
+                Visible = false
+            };
+            var btnOk = new Button { Text = "确定", Left = 190, Top = 95, Width = 75, Height = 28 };
+            var btnCancel = new Button { Text = "取消", Left = 275, Top = 95, Width = 75, Height = 28, DialogResult = DialogResult.Cancel };
+
+            btnOk.Click += (s, e) =>
+            {
+                string value = txtInput.Text.Trim();
+                if (string.IsNullOrEmpty(value))
+                {
+                    lblError.Text = "名称不能为空";
+                    lblError.Visible = true;
+                    return;
+                }
+                if (value.Contains('/') || value.Contains('\\'))
+                {
+                    lblError.Text = "名称不能包含 / 或 \\ 字符";
+                    lblError.Visible = true;
+                    return;
+                }
+                form.DialogResult = DialogResult.OK;
+                form.Close();
+            };
+
+            form.Controls.AddRange(new Control[] { lblPrompt, txtInput, lblError, btnOk, btnCancel });
+            form.AcceptButton = btnOk;
+            form.CancelButton = btnCancel;
+
+            return form.ShowDialog() == DialogResult.OK ? txtInput.Text.Trim() : null;
+        }
+
+        #endregion
+
+
+
+        #region 拖拽传输处理 (Task 10.3)
+
+        /// <summary>
+        /// 拖拽上传请求 - 从本地拖拽到远程
+        /// </summary>
+        private async void DragDrop_UploadRequested(object? sender, DragTransferEventArgs e)
+        {
+            if (_ftpClient == null || e.Items.Count == 0) return;
+
+            // 构建完整的本地路径列表
+            var localPaths = new List<string>();
+            foreach (var item in e.Items)
+            {
+                string fullPath = Path.IsPathRooted(item) ? item : Path.Combine(_currentLocalPath, item);
+                localPaths.Add(fullPath);
+            }
+
+            // 确保 BatchTransferManager 已初始化
+            EnsureBatchTransferManager();
+
+            if (_batchTransferManager == null) return;
+
+            var batchId = Guid.NewGuid().ToString();
+            _notificationManager?.BeginBatch(batchId);
+            AppendLog($"开始批量上传: {localPaths.Count} 个项目");
+
+            try
+            {
+                var result = await _batchTransferManager.StartBatchUploadAsync(localPaths, _currentRemotePath);
+                AppendLog($"批量上传完成 - 成功: {result.SuccessCount}, 失败: {result.FailedCount}");
+
+                // 刷新远程列表
+                if (_ftpClient != null)
+                {
+                    await Task.Run(() => RefreshRemoteListAsync());
+                }
+            }
+            catch (Exception ex)
+            {
+                AppendLog($"批量上传错误: {ex.Message}");
+            }
+        }
+
+        /// <summary>
+        /// 拖拽下载请求 - 从远程拖拽到本地
+        /// </summary>
+        private async void DragDrop_DownloadRequested(object? sender, DragTransferEventArgs e)
+        {
+            if (_ftpClient == null || e.Items.Count == 0) return;
+
+            // 根据拖拽项构建 RemoteFileEntry 列表
+            var remoteEntries = new List<RemoteFileEntry>();
+            foreach (var item in e.Items)
+            {
+                // 在远程 ListView 中查找对应的 FtpFileInfo
+                FtpFileInfo? fileInfo = null;
+                foreach (ListViewItem lvItem in _lvRemote.Items)
+                {
+                    if (lvItem.Tag is FtpFileInfo info && info.Name == item)
+                    {
+                        fileInfo = info;
+                        break;
+                    }
+                }
+
+                string remotePath = item.StartsWith("/")
+                    ? item
+                    : (_currentRemotePath.TrimEnd('/') + "/" + item);
+
+                remoteEntries.Add(new RemoteFileEntry
+                {
+                    FullPath = remotePath,
+                    RelativePath = Path.GetFileName(remotePath.TrimEnd('/')),
+                    IsDirectory = fileInfo?.IsDirectory ?? false,
+                    Size = fileInfo?.Size ?? 0,
+                    Depth = 0
+                });
+            }
+
+            // 确保 BatchTransferManager 已初始化
+            EnsureBatchTransferManager();
+
+            if (_batchTransferManager == null) return;
+
+            var batchId = Guid.NewGuid().ToString();
+            _notificationManager?.BeginBatch(batchId);
+            AppendLog($"开始批量下载: {remoteEntries.Count} 个项目");
+
+            try
+            {
+                var result = await _batchTransferManager.StartBatchDownloadAsync(remoteEntries, _currentLocalPath);
+                AppendLog($"批量下载完成 - 成功: {result.SuccessCount}, 失败: {result.FailedCount}");
+
+                // 刷新本地列表
+                if (InvokeRequired)
+                    BeginInvoke(RefreshLocalList);
+                else
+                    RefreshLocalList();
+            }
+            catch (Exception ex)
+            {
+                AppendLog($"批量下载错误: {ex.Message}");
+            }
+        }
+
+        /// <summary>
+        /// 确保 BatchTransferManager 和 RemoteFileManager 已初始化（需要 FTP 连接）
+        /// </summary>
+        private void EnsureBatchTransferManager()
+        {
+            if (_batchTransferManager != null && _remoteFileManager != null) return;
+            if (_ftpClient == null) return;
+
+            _remoteFileManager ??= new RemoteFileManager(_ftpClient);
+            _batchTransferManager ??= new BatchTransferManager(_ftpClient, _transferManager, _remoteFileManager);
+            _batchTransferManager.BatchProgressChanged += BatchTransferManager_BatchProgressChanged;
+            _batchTransferManager.BatchCompleted += BatchTransferManager_BatchCompleted;
+        }
+
+        /// <summary>
+        /// 批量进度变更处理
+        /// </summary>
+        private void BatchTransferManager_BatchProgressChanged(object? sender, BatchProgressEventArgs e)
+        {
+            if (InvokeRequired)
+            {
+                BeginInvoke(() => BatchTransferManager_BatchProgressChanged(sender, e));
+                return;
+            }
+
+            AppendLog($"批量进度: {e.CompletedItems}/{e.TotalItems} - {e.CurrentFileName}");
+        }
+
+        /// <summary>
+        /// 批量操作完成处理
+        /// </summary>
+        private void BatchTransferManager_BatchCompleted(object? sender, BatchCompletedEventArgs e)
+        {
+            if (InvokeRequired)
+            {
+                BeginInvoke(() => BatchTransferManager_BatchCompleted(sender, e));
+                return;
+            }
+
+            _notificationManager?.EndBatch(e.Result.BatchId, e.Result);
+        }
+
+        /// <summary>
+        /// 传输完成通知处理（单文件通知）
+        /// </summary>
+        private void NotificationManager_TransferCompleted(object? sender, TransferCompletedEventArgs e)
+        {
+            _notificationManager?.NotifyTransferCompleted(e.Task);
         }
 
         #endregion

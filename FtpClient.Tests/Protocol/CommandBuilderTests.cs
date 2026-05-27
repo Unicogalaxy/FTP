@@ -302,4 +302,131 @@ public class CommandBuilderTests
         string longFilename = new string('a', 510);
         Assert.Throws<ArgumentException>(() => CommandBuilder.Retr(longFilename));
     }
+
+    // ===== Task 1.1: DELE、RMD、MKD、RNFR、RNTO命令 =====
+
+    [Fact]
+    public void Dele_ReturnsCorrectFormat()
+    {
+        string result = CommandBuilder.Dele("test.txt");
+        Assert.Equal("DELE test.txt\r\n", result);
+    }
+
+    [Fact]
+    public void Rmd_ReturnsCorrectFormat()
+    {
+        string result = CommandBuilder.Rmd("/home/user/dir");
+        Assert.Equal("RMD /home/user/dir\r\n", result);
+    }
+
+    [Fact]
+    public void Mkd_ReturnsCorrectFormat()
+    {
+        string result = CommandBuilder.Mkd("newdir");
+        Assert.Equal("MKD newdir\r\n", result);
+    }
+
+    [Fact]
+    public void Rnfr_ReturnsCorrectFormat()
+    {
+        string result = CommandBuilder.Rnfr("oldname.txt");
+        Assert.Equal("RNFR oldname.txt\r\n", result);
+    }
+
+    [Fact]
+    public void Rnto_ReturnsCorrectFormat()
+    {
+        string result = CommandBuilder.Rnto("newname.txt");
+        Assert.Equal("RNTO newname.txt\r\n", result);
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("")]
+    [InlineData(" ")]
+    [InlineData("\t")]
+    [InlineData("\n")]
+    public void Dele_NullOrWhitespace_ThrowsArgumentException(string? input)
+    {
+        Assert.Throws<ArgumentException>(() => CommandBuilder.Dele(input!));
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("")]
+    [InlineData(" ")]
+    [InlineData("\t")]
+    [InlineData("\n")]
+    public void Rmd_NullOrWhitespace_ThrowsArgumentException(string? input)
+    {
+        Assert.Throws<ArgumentException>(() => CommandBuilder.Rmd(input!));
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("")]
+    [InlineData(" ")]
+    [InlineData("\t")]
+    [InlineData("\n")]
+    public void Mkd_NullOrWhitespace_ThrowsArgumentException(string? input)
+    {
+        Assert.Throws<ArgumentException>(() => CommandBuilder.Mkd(input!));
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("")]
+    [InlineData(" ")]
+    [InlineData("\t")]
+    [InlineData("\n")]
+    public void Rnfr_NullOrWhitespace_ThrowsArgumentException(string? input)
+    {
+        Assert.Throws<ArgumentException>(() => CommandBuilder.Rnfr(input!));
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("")]
+    [InlineData(" ")]
+    [InlineData("\t")]
+    [InlineData("\n")]
+    public void Rnto_NullOrWhitespace_ThrowsArgumentException(string? input)
+    {
+        Assert.Throws<ArgumentException>(() => CommandBuilder.Rnto(input!));
+    }
+
+    [Fact]
+    public void Dele_ExceedingMaxLength_ThrowsArgumentException()
+    {
+        string longFilename = new string('a', 510);
+        Assert.Throws<ArgumentException>(() => CommandBuilder.Dele(longFilename));
+    }
+
+    [Fact]
+    public void Rmd_ExceedingMaxLength_ThrowsArgumentException()
+    {
+        string longDir = new string('a', 510);
+        Assert.Throws<ArgumentException>(() => CommandBuilder.Rmd(longDir));
+    }
+
+    [Fact]
+    public void Mkd_ExceedingMaxLength_ThrowsArgumentException()
+    {
+        string longDir = new string('a', 510);
+        Assert.Throws<ArgumentException>(() => CommandBuilder.Mkd(longDir));
+    }
+
+    [Fact]
+    public void Rnfr_ExceedingMaxLength_ThrowsArgumentException()
+    {
+        string longPath = new string('a', 510);
+        Assert.Throws<ArgumentException>(() => CommandBuilder.Rnfr(longPath));
+    }
+
+    [Fact]
+    public void Rnto_ExceedingMaxLength_ThrowsArgumentException()
+    {
+        string longPath = new string('a', 510);
+        Assert.Throws<ArgumentException>(() => CommandBuilder.Rnto(longPath));
+    }
 }

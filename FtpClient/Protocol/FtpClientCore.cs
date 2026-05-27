@@ -50,6 +50,13 @@ namespace FtpClient.Protocol
         private TlsManager? _tlsManager;
         private string? _host;
         private bool _disposed;
+        private readonly object _commandLock = new object();
+
+        /// <summary>
+        /// 控制连接命令锁 - 确保同一时间只有一个线程可以发送命令和读取响应。
+        /// 调用方在需要原子执行多个命令序列时应使用此锁（如完整的传输流程）。
+        /// </summary>
+        public object CommandLock => _commandLock;
 
         /// <summary>
         /// 当前连接状态
@@ -178,49 +185,48 @@ namespace FtpClient.Protocol
         /// <returns>登录是否成功</returns>
         public bool Login(string username, string password)
         {
-            if (State != FtpConnectionState.Connected)
-                throw new InvalidOperationException("未连接到服务器，请先调用Connect。");
-
-            State = FtpConnectionState.Authenticating;
-
-            // Send USER command
-            SendCommand(CommandBuilder.User(username));
-            var userResponse = ReadResponse();
-
-            if (userResponse.Code == 230)
+            lock (_commandLock)
             {
-                // Some servers accept login with just USER
-                State = FtpConnectionState.Authenticated;
-                return true;
-            }
+                if (State != FtpConnectionState.Connected)
+                    throw new InvalidOperationException("未连接到服务器，请先调用Connect。");
 
-            if (userResponse.Code != 331)
-            {
-                // Unexpected response
+                State = FtpConnectionState.Authenticating;
+
+                // Send USER command
+                SendCommand(CommandBuilder.User(username));
+                var userResponse = ReadResponse();
+
+                if (userResponse.Code == 230)
+                {
+                    State = FtpConnectionState.Authenticated;
+                    return true;
+                }
+
+                if (userResponse.Code != 331)
+                {
+                    State = FtpConnectionState.Connected;
+                    return false;
+                }
+
+                // Send PASS command
+                SendCommand(CommandBuilder.Pass(password));
+                var passResponse = ReadResponse();
+
+                if (passResponse.Code == 230)
+                {
+                    State = FtpConnectionState.Authenticated;
+                    return true;
+                }
+
+                if (passResponse.Code == 530)
+                {
+                    State = FtpConnectionState.Connected;
+                    return false;
+                }
+
                 State = FtpConnectionState.Connected;
                 return false;
             }
-
-            // Send PASS command
-            SendCommand(CommandBuilder.Pass(password));
-            var passResponse = ReadResponse();
-
-            if (passResponse.Code == 230)
-            {
-                State = FtpConnectionState.Authenticated;
-                return true;
-            }
-
-            if (passResponse.Code == 530)
-            {
-                // Authentication failed - stay Connected so user can retry
-                State = FtpConnectionState.Connected;
-                return false;
-            }
-
-            // Other unexpected response
-            State = FtpConnectionState.Connected;
-            return false;
         }
 
         /// <summary>
@@ -228,30 +234,33 @@ namespace FtpClient.Protocol
         /// </summary>
         public void Disconnect()
         {
-            try
+            lock (_commandLock)
             {
-                if (IsConnected && _writer != null)
+                try
                 {
-                    SendCommand(CommandBuilder.Quit());
-                    try
+                    if (IsConnected && _writer != null)
                     {
-                        ReadResponse();
-                    }
-                    catch
-                    {
-                        // Ignore response errors during disconnect
+                        SendCommand(CommandBuilder.Quit());
+                        try
+                        {
+                            ReadResponse();
+                        }
+                        catch
+                        {
+                            // Ignore response errors during disconnect
+                        }
                     }
                 }
-            }
-            catch
-            {
-                // Ignore errors during disconnect
-            }
-            finally
-            {
-                _dataConnectionManager.CloseDataConnection();
-                CleanupConnection();
-                State = FtpConnectionState.Disconnected;
+                catch
+                {
+                    // Ignore errors during disconnect
+                }
+                finally
+                {
+                    _dataConnectionManager.CloseDataConnection();
+                    CleanupConnection();
+                    State = FtpConnectionState.Disconnected;
+                }
             }
         }
 
@@ -261,15 +270,18 @@ namespace FtpClient.Protocol
         /// <returns>当前目录路径</returns>
         public string GetCurrentDirectory()
         {
-            EnsureAuthenticated();
+            lock (_commandLock)
+            {
+                EnsureAuthenticated();
 
-            SendCommand(CommandBuilder.Pwd());
-            var response = ReadResponse();
+                SendCommand(CommandBuilder.Pwd());
+                var response = ReadResponse();
 
-            if (response.Code != 257)
-                throw new IOException($"PWD命令失败: {response.Code} {response.Message}");
+                if (response.Code != 257)
+                    throw new IOException($"PWD命令失败: {response.Code} {response.Message}");
 
-            return ResponseParser.ParsePwdResponse(response.Message);
+                return ResponseParser.ParsePwdResponse(response.Message);
+            }
         }
 
         /// <summary>
@@ -279,12 +291,15 @@ namespace FtpClient.Protocol
         /// <returns>切换是否成功</returns>
         public bool ChangeDirectory(string path)
         {
-            EnsureAuthenticated();
+            lock (_commandLock)
+            {
+                EnsureAuthenticated();
 
-            SendCommand(CommandBuilder.Cwd(path));
-            var response = ReadResponse();
+                SendCommand(CommandBuilder.Cwd(path));
+                var response = ReadResponse();
 
-            return response.Code == 250;
+                return response.Code == 250;
+            }
         }
 
         /// <summary>
@@ -293,46 +308,48 @@ namespace FtpClient.Protocol
         /// <returns>文件信息列表</returns>
         public List<FtpFileInfo> ListDirectory()
         {
-            EnsureAuthenticated();
-
-            // Establish data connection
-            var dataClient = EstablishDataConnection();
-
-            // Send LIST command
-            SendCommand(CommandBuilder.List());
-            var response = ReadResponse();
-
-            if (!response.IsPositivePreliminary && !response.IsSuccess)
+            lock (_commandLock)
             {
-                _dataConnectionManager.CloseDataConnection();
-                throw new IOException($"LIST命令失败: {response.Code} {response.Message}");
-            }
+                EnsureAuthenticated();
 
-            // Read data from data connection（使用GetDataStream支持TLS包装）
-            string listData;
-            try
-            {
-                using (var dataStream = GetDataStream(dataClient))
-                using (var dataReader = new StreamReader(dataStream, Encoding.UTF8))
+                // Establish data connection
+                var dataClient = EstablishDataConnection();
+
+                // Send LIST command
+                SendCommand(CommandBuilder.List());
+                var response = ReadResponse();
+
+                if (!response.IsPositivePreliminary && !response.IsSuccess)
                 {
-                    listData = dataReader.ReadToEnd();
+                    _dataConnectionManager.CloseDataConnection();
+                    throw new IOException($"LIST命令失败: {response.Code} {response.Message}");
                 }
-            }
-            catch (AuthenticationException ex)
-            {
-                // 数据连接TLS握手失败：关闭数据连接，记录错误
+
+                // Read data from data connection（使用GetDataStream支持TLS包装）
+                string listData;
+                try
+                {
+                    using (var dataStream = GetDataStream(dataClient))
+                    using (var dataReader = new StreamReader(dataStream, Encoding.UTF8))
+                    {
+                        listData = dataReader.ReadToEnd();
+                    }
+                }
+                catch (AuthenticationException ex)
+                {
+                    _dataConnectionManager.CloseDataConnection();
+                    throw new IOException($"数据通道加密握手失败：{ex.Message}", ex);
+                }
+
+                // Close data connection
                 _dataConnectionManager.CloseDataConnection();
-                throw new IOException($"数据通道加密握手失败：{ex.Message}", ex);
+
+                // Read the transfer complete response (226)
+                var completeResponse = ReadResponse();
+
+                // Parse the directory listing
+                return FileListParser.Parse(listData);
             }
-
-            // Close data connection
-            _dataConnectionManager.CloseDataConnection();
-
-            // Read the transfer complete response (226)
-            var completeResponse = ReadResponse();
-
-            // Parse the directory listing
-            return FileListParser.Parse(listData);
         }
 
         /// <summary>
@@ -342,18 +359,21 @@ namespace FtpClient.Protocol
         /// <returns>文件大小（字节）</returns>
         public long GetFileSize(string remoteFile)
         {
-            EnsureAuthenticated();
+            lock (_commandLock)
+            {
+                EnsureAuthenticated();
 
-            SendCommand(CommandBuilder.Size(remoteFile));
-            var response = ReadResponse();
+                SendCommand(CommandBuilder.Size(remoteFile));
+                var response = ReadResponse();
 
-            if (response.Code != 213)
-                throw new IOException($"SIZE命令失败: {response.Code} {response.Message}");
+                if (response.Code != 213)
+                    throw new IOException($"SIZE命令失败: {response.Code} {response.Message}");
 
-            if (!long.TryParse(response.Message.Trim(), out long size))
-                throw new FormatException($"无法解析文件大小: '{response.Message}'");
+                if (!long.TryParse(response.Message.Trim(), out long size))
+                    throw new FormatException($"无法解析文件大小: '{response.Message}'");
 
-            return size;
+                return size;
+            }
         }
 
         /// <summary>
@@ -361,13 +381,16 @@ namespace FtpClient.Protocol
         /// </summary>
         public void SetBinaryMode()
         {
-            EnsureAuthenticated();
+            lock (_commandLock)
+            {
+                EnsureAuthenticated();
 
-            SendCommand(CommandBuilder.Type("I"));
-            var response = ReadResponse();
+                SendCommand(CommandBuilder.Type("I"));
+                var response = ReadResponse();
 
-            if (response.Code != 200)
-                throw new IOException($"TYPE I命令失败: {response.Code} {response.Message}");
+                if (response.Code != 200)
+                    throw new IOException($"TYPE I命令失败: {response.Code} {response.Message}");
+            }
         }
 
         /// <summary>
@@ -509,6 +532,14 @@ namespace FtpClient.Protocol
             return response;
         }
 
+        /// <summary>
+        /// 关闭当前数据连接（TcpClient），确保 TCP FIN 被发送到服务器
+        /// </summary>
+        public void CloseDataConnection()
+        {
+            _dataConnectionManager.CloseDataConnection();
+        }
+
         #region Helper Methods
 
         /// <summary>
@@ -587,7 +618,7 @@ namespace FtpClient.Protocol
         /// <summary>
         /// 发送FTP命令到服务器并触发CommandSent事件
         /// </summary>
-        private void SendCommand(string command)
+        internal void SendCommand(string command)
         {
             if (_writer == null)
                 throw new InvalidOperationException("控制连接未建立。");
@@ -607,7 +638,7 @@ namespace FtpClient.Protocol
         /// <summary>
         /// 从服务器读取响应并触发ResponseReceived事件
         /// </summary>
-        private FtpResponse ReadResponse()
+        internal FtpResponse ReadResponse()
         {
             if (_reader == null)
                 throw new InvalidOperationException("控制连接未建立。");
@@ -638,7 +669,7 @@ namespace FtpClient.Protocol
         /// <summary>
         /// 建立数据连接（先尝试PASV，失败则切换PORT模式）
         /// </summary>
-        private TcpClient EstablishDataConnection()
+        internal TcpClient EstablishDataConnection()
         {
             // Try PASV mode first
             try
@@ -702,7 +733,7 @@ namespace FtpClient.Protocol
         /// <summary>
         /// 确保已经通过认证
         /// </summary>
-        private void EnsureAuthenticated()
+        internal void EnsureAuthenticated()
         {
             if (State != FtpConnectionState.Authenticated && State != FtpConnectionState.Transferring)
                 throw new InvalidOperationException("未认证，请先登录。");

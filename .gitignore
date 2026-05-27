@@ -61,4 +61,14 @@ Desktop.ini
 appsettings.Development.json
 appsettings.Local.json
 
-.kiro
+# Kiro
+.kiro/
+
+# Python virtual environment (test server)
+.venv/
+__pycache__/
+*.pyc
+
+# Test server generated files
+ftp_test_root/
+certs/

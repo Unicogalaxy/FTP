@@ -11,7 +11,7 @@ namespace FtpClient.Business
     public class TransferManager
     {
         private const int BufferSize = 8192;
-        private const int SpeedCalculationIntervalMs = 1000;
+        private const int ProgressUpdateIntervalMs = 500; // 进度更新最小间隔（毫秒），避免UI闪烁
 
         private readonly ConcurrentDictionary<string, CancellationTokenSource> _cancellationTokens = new();
         private readonly ConcurrentDictionary<string, TransferTask> _activeTasks = new();
@@ -160,56 +160,54 @@ namespace FtpClient.Business
             try
             {
                 task.Status = TransferStatus.Transferring;
+                task.StartTime = DateTime.Now;
 
-                // Set binary mode and get file size
-                client.SetBinaryMode();
-                long fileSize = client.GetFileSize(task.RemotePath);
-                task.TotalBytes = fileSize;
-
-                // Open download stream with offset for resume
-                using var networkStream = client.OpenDownloadStream(task.RemotePath, offset);
-
-                // Open local file for writing (append if resuming)
-                using var fileStream = offset > 0
-                    ? new FileStream(task.LocalPath, FileMode.Open, FileAccess.Write, FileShare.None)
-                    : new FileStream(task.LocalPath, FileMode.Create, FileAccess.Write, FileShare.None);
-
-                if (offset > 0)
+                // 持有命令锁，确保整个传输流程不会被其他命令打断
+                lock (client.CommandLock)
                 {
-                    fileStream.Seek(offset, SeekOrigin.Begin);
+                    // Set binary mode and get file size
+                    client.SetBinaryMode();
+                    long fileSize = client.GetFileSize(task.RemotePath);
+                    task.TotalBytes = fileSize;
+
+                    // Open download stream with offset for resume
+                    using var networkStream = client.OpenDownloadStream(task.RemotePath, offset);
+
+                    // Open local file for writing (append if resuming)
+                    using var fileStream = offset > 0
+                        ? new FileStream(task.LocalPath, FileMode.Open, FileAccess.Write, FileShare.None)
+                        : new FileStream(task.LocalPath, FileMode.Create, FileAccess.Write, FileShare.None);
+
+                    if (offset > 0)
+                    {
+                        fileStream.Seek(offset, SeekOrigin.Begin);
+                    }
+
+                    task.TransferredBytes = offset;
+
+                    // Transfer data with progress reporting and speed calculation
+                    TransferData(networkStream, fileStream, task, cancellationToken);
+
+                    if (cancellationToken.IsCancellationRequested)
+                    {
+                        return;
+                    }
+
+                    // Finalize transfer - read 226 response
+                    client.FinalizeTransfer();
                 }
 
-                task.TransferredBytes = offset;
-
-                // Transfer data with progress reporting and speed calculation
-                TransferData(networkStream, fileStream, task, cancellationToken);
-
-                if (cancellationToken.IsCancellationRequested)
-                {
-                    return;
-                }
-
-                // Finalize transfer - read 226 response
-                client.FinalizeTransfer();
-
+                // 在锁外触发完成事件，避免死锁
+                task.EndTime = DateTime.Now;
                 task.Status = TransferStatus.Completed;
-                task.SpeedBytesPerSecond = 0;
+                task.SpeedBytesPerSecond = task.AverageSpeedBytesPerSecond;
                 task.EstimatedTimeRemaining = TimeSpan.Zero;
 
                 OnTransferCompleted(task);
             }
             catch (OperationCanceledException)
             {
-                // Transfer was cancelled - Abort the FTP connection
-                try
-                {
-                    client.Abort();
-                }
-                catch
-                {
-                    // Ignore abort errors
-                }
-
+                try { client.Abort(); } catch { }
                 task.Status = TransferStatus.Cancelled;
                 task.SpeedBytesPerSecond = 0;
                 task.EstimatedTimeRemaining = TimeSpan.Zero;
@@ -219,7 +217,6 @@ namespace FtpClient.Business
                 task.Status = TransferStatus.Interrupted;
                 task.SpeedBytesPerSecond = 0;
                 task.EstimatedTimeRemaining = TimeSpan.Zero;
-
                 OnTransferError(task, ex);
             }
             finally
@@ -237,6 +234,7 @@ namespace FtpClient.Business
             try
             {
                 task.Status = TransferStatus.Transferring;
+                task.StartTime = DateTime.Now;
 
                 // Get local file size
                 var fileInfo = new FileInfo(task.LocalPath);
@@ -245,54 +243,60 @@ namespace FtpClient.Business
 
                 task.TotalBytes = fileInfo.Length;
 
-                // Set binary mode
-                client.SetBinaryMode();
-
-                // Open upload stream with offset for resume
-                using var networkStream = client.OpenUploadStream(task.RemotePath, offset);
-
-                // Open local file for reading
-                using var fileStream = new FileStream(task.LocalPath, FileMode.Open, FileAccess.Read, FileShare.Read);
-
-                if (offset > 0)
+                // 持有命令锁，确保整个传输流程不会被其他命令打断
+                lock (client.CommandLock)
                 {
-                    fileStream.Seek(offset, SeekOrigin.Begin);
+                    // Set binary mode
+                    client.SetBinaryMode();
+
+                    // Open upload stream with offset for resume
+                    using var networkStream = client.OpenUploadStream(task.RemotePath, offset);
+
+                    // Open local file for reading
+                    using var fileStream = new FileStream(task.LocalPath, FileMode.Open, FileAccess.Read, FileShare.Read);
+
+                    if (offset > 0)
+                    {
+                        fileStream.Seek(offset, SeekOrigin.Begin);
+                    }
+
+                    task.TransferredBytes = offset;
+
+                    // Transfer data with progress reporting and speed calculation
+                    TransferData(fileStream, networkStream, task, cancellationToken);
+
+                    if (cancellationToken.IsCancellationRequested)
+                    {
+                        return;
+                    }
+
+                    // 上传完成后正确关闭数据连接
+                    networkStream.Flush();
+
+                    // 对于 FTPS 的 SslStream，需要显式发送 TLS close_notify
+                    if (networkStream is System.Net.Security.SslStream sslDataStream)
+                    {
+                        sslDataStream.ShutdownAsync().GetAwaiter().GetResult();
+                    }
+
+                    networkStream.Close();
+                    client.CloseDataConnection();
+
+                    // Finalize transfer - read 226 response
+                    client.FinalizeTransfer();
                 }
 
-                task.TransferredBytes = offset;
-
-                // Transfer data with progress reporting and speed calculation
-                TransferData(fileStream, networkStream, task, cancellationToken);
-
-                if (cancellationToken.IsCancellationRequested)
-                {
-                    return;
-                }
-
-                // Close the network stream to signal end of upload
-                networkStream.Close();
-
-                // Finalize transfer - read 226 response
-                client.FinalizeTransfer();
-
+                // 在锁外触发完成事件，避免死锁
+                task.EndTime = DateTime.Now;
                 task.Status = TransferStatus.Completed;
-                task.SpeedBytesPerSecond = 0;
+                task.SpeedBytesPerSecond = task.AverageSpeedBytesPerSecond;
                 task.EstimatedTimeRemaining = TimeSpan.Zero;
 
                 OnTransferCompleted(task);
             }
             catch (OperationCanceledException)
             {
-                // Transfer was cancelled - Abort the FTP connection
-                try
-                {
-                    client.Abort();
-                }
-                catch
-                {
-                    // Ignore abort errors
-                }
-
+                try { client.Abort(); } catch { }
                 task.Status = TransferStatus.Cancelled;
                 task.SpeedBytesPerSecond = 0;
                 task.EstimatedTimeRemaining = TimeSpan.Zero;
@@ -302,7 +306,6 @@ namespace FtpClient.Business
                 task.Status = TransferStatus.Interrupted;
                 task.SpeedBytesPerSecond = 0;
                 task.EstimatedTimeRemaining = TimeSpan.Zero;
-
                 OnTransferError(task, ex);
             }
             finally
@@ -323,6 +326,7 @@ namespace FtpClient.Business
         {
             var buffer = new byte[BufferSize];
             var speedTracker = new SpeedTracker();
+            long lastProgressUpdateTick = Environment.TickCount64;
 
             int bytesRead;
             while ((bytesRead = source.Read(buffer, 0, buffer.Length)) > 0)
@@ -348,9 +352,17 @@ namespace FtpClient.Business
                     task.EstimatedTimeRemaining = TimeSpan.MaxValue;
                 }
 
-                // Report progress
-                OnProgressChanged(task);
+                // 限制进度更新频率，避免UI闪烁
+                long now = Environment.TickCount64;
+                if (now - lastProgressUpdateTick >= ProgressUpdateIntervalMs)
+                {
+                    lastProgressUpdateTick = now;
+                    OnProgressChanged(task);
+                }
             }
+
+            // 传输结束后最后更新一次进度（确保100%被显示）
+            OnProgressChanged(task);
         }
 
         /// <summary>

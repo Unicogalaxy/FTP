@@ -14,6 +14,35 @@ namespace FtpClient.Models
         public TransferStatus Status { get; set; }
         public double SpeedBytesPerSecond { get; set; }
         public TimeSpan EstimatedTimeRemaining { get; set; }
+
+        /// <summary>
+        /// 关联的批量操作 ID，null 表示单文件操作
+        /// </summary>
+        public string? BatchId { get; set; }
+
+        /// <summary>
+        /// 传输开始时间（用于计算平均速度）
+        /// </summary>
+        public DateTime StartTime { get; set; }
+
+        /// <summary>
+        /// 传输结束时间
+        /// </summary>
+        public DateTime EndTime { get; set; }
+
+        /// <summary>
+        /// 平均速度（字节/秒），传输完成后可用
+        /// </summary>
+        public double AverageSpeedBytesPerSecond
+        {
+            get
+            {
+                if (Status != TransferStatus.Completed || StartTime == default)
+                    return 0;
+                var elapsed = (EndTime - StartTime).TotalSeconds;
+                return elapsed > 0 ? TransferredBytes / elapsed : 0;
+            }
+        }
     }
 
     /// <summary>
