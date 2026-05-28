@@ -49,6 +49,9 @@ namespace FtpClient.Protocol
         private readonly DataConnectionManager _dataConnectionManager;
         private TlsManager? _tlsManager;
         private string? _host;
+        private string? _username;
+        private string? _password;
+        private int _port;
         private bool _disposed;
         private readonly object _commandLock = new object();
 
@@ -57,6 +60,26 @@ namespace FtpClient.Protocol
         /// 调用方在需要原子执行多个命令序列时应使用此锁（如完整的传输流程）。
         /// </summary>
         public object CommandLock => _commandLock;
+
+        /// <summary>
+        /// 当前连接的主机地址
+        /// </summary>
+        public string? Host => _host;
+
+        /// <summary>
+        /// 当前连接的端口号
+        /// </summary>
+        public int Port => _port;
+
+        /// <summary>
+        /// 存储的用户名（供重连使用）
+        /// </summary>
+        internal string? StoredUsername => _username;
+
+        /// <summary>
+        /// 存储的密码（供重连使用）
+        /// </summary>
+        internal string? StoredPassword => _password;
 
         /// <summary>
         /// 当前连接状态
@@ -82,6 +105,17 @@ namespace FtpClient.Protocol
         /// 当前TLS是否已激活（控制连接已加密）
         /// </summary>
         public bool IsTlsActive => _tlsManager?.IsTlsActive ?? false;
+
+        /// <summary>
+        /// UTF-8 编码是否已协商激活
+        /// </summary>
+        public bool IsUtf8Active { get; private set; }
+
+        /// <summary>
+        /// 命令编码（UTF-8 协商成功时为 UTF-8，否则为 ASCII）
+        /// 影响后续所有命令发送和数据通道读取
+        /// </summary>
+        public Encoding CommandEncoding { get; private set; } = Encoding.ASCII;
 
         /// <summary>
         /// FTP命令发送事件（用于日志记录）
@@ -117,6 +151,7 @@ namespace FtpClient.Protocol
 
             State = FtpConnectionState.Connecting;
             _host = host;
+            _port = port;
 
             try
             {
@@ -127,6 +162,14 @@ namespace FtpClient.Protocol
                     CleanupConnection();
                     State = FtpConnectionState.Disconnected;
                     throw new TimeoutException($"连接服务器超时（{timeoutMs}毫秒）");
+                }
+
+                // 隐式 FTPS：TCP 连接后直接进行 TLS 握手，不读取明文欢迎消息
+                if (Mode == ConnectionMode.ImplicitFtps)
+                {
+                    UpgradeToImplicitTls();
+                    State = FtpConnectionState.Connected;
+                    return true;
                 }
 
                 var stream = _controlClient.GetStream();
@@ -199,6 +242,9 @@ namespace FtpClient.Protocol
                 if (userResponse.Code == 230)
                 {
                     State = FtpConnectionState.Authenticated;
+                    _username = username;
+                    _password = password;
+                    NegotiateUtf8Internal();
                     return true;
                 }
 
@@ -215,6 +261,9 @@ namespace FtpClient.Protocol
                 if (passResponse.Code == 230)
                 {
                     State = FtpConnectionState.Authenticated;
+                    _username = username;
+                    _password = password;
+                    NegotiateUtf8Internal();
                     return true;
                 }
 
@@ -225,6 +274,45 @@ namespace FtpClient.Protocol
                 }
 
                 State = FtpConnectionState.Connected;
+                return false;
+            }
+        }
+
+        /// <summary>
+        /// 协商 UTF-8 编码：发送 OPTS UTF8 ON 命令
+        /// 响应 200 则激活 UTF-8 编码，否则回退到系统默认编码并发出警告
+        /// </summary>
+        /// <returns>UTF-8 是否协商成功</returns>
+        public bool NegotiateUtf8()
+        {
+            lock (_commandLock)
+            {
+                EnsureAuthenticated();
+
+                SendCommand(CommandBuilder.OptsUtf8On());
+                var response = ReadResponse();
+
+                if (response.Code == 200)
+                {
+                    CommandEncoding = new UTF8Encoding(false);
+                    IsUtf8Active = true;
+                    RebuildStreamReaderWriter(new UTF8Encoding(false));
+                    return true;
+                }
+
+                // 500/502: 服务器不支持该命令，回退到系统默认编码
+                if (response.Code == 500 || response.Code == 502)
+                {
+                    CommandEncoding = Encoding.Default;
+                    IsUtf8Active = false;
+                    OnResponseReceived($"[警告] UTF-8 协商被服务器拒绝 (响应码 {response.Code})，回退到系统默认编码");
+                    return false;
+                }
+
+                // 其他响应码：同样回退并警告
+                CommandEncoding = Encoding.Default;
+                IsUtf8Active = false;
+                OnResponseReceived($"[警告] UTF-8 协商收到意外响应 (响应码 {response.Code})，回退到系统默认编码");
                 return false;
             }
         }
@@ -330,7 +418,7 @@ namespace FtpClient.Protocol
                 try
                 {
                     using (var dataStream = GetDataStream(dataClient))
-                    using (var dataReader = new StreamReader(dataStream, Encoding.UTF8))
+                    using (var dataReader = new StreamReader(dataStream, CommandEncoding))
                     {
                         listData = dataReader.ReadToEnd();
                     }
@@ -350,6 +438,109 @@ namespace FtpClient.Protocol
                 // Parse the directory listing
                 return FileListParser.Parse(listData);
             }
+        }
+
+        /// <summary>
+        /// 获取当前目录的文件列表（MLSD 优先，失败回退 LIST）
+        /// 先尝试 MLSD 命令通过数据连接读取并用 MlsdParser 解析；
+        /// 若服务器返回 5xx 错误则自动回退到现有 LIST + FileListParser
+        /// </summary>
+        /// <returns>文件信息列表</returns>
+        public List<FtpFileInfo> ListDirectoryMlsd()
+        {
+            lock (_commandLock)
+            {
+                EnsureAuthenticated();
+
+                // Establish data connection for MLSD
+                var dataClient = EstablishDataConnection();
+
+                // Send MLSD command
+                SendCommand(CommandBuilder.Mlsd());
+                var response = ReadResponse();
+
+                // If server returns 5xx (permanent error), fall back to LIST
+                if (response.IsPermanentError)
+                {
+                    _dataConnectionManager.CloseDataConnection();
+                    return ListDirectoryInternal();
+                }
+
+                if (!response.IsPositivePreliminary && !response.IsSuccess)
+                {
+                    _dataConnectionManager.CloseDataConnection();
+                    throw new IOException($"MLSD命令失败: {response.Code} {response.Message}");
+                }
+
+                // Read data from data connection using CommandEncoding
+                string mlsdData;
+                try
+                {
+                    using (var dataStream = GetDataStream(dataClient))
+                    using (var dataReader = new StreamReader(dataStream, CommandEncoding))
+                    {
+                        mlsdData = dataReader.ReadToEnd();
+                    }
+                }
+                catch (AuthenticationException ex)
+                {
+                    _dataConnectionManager.CloseDataConnection();
+                    throw new IOException($"数据通道加密握手失败：{ex.Message}", ex);
+                }
+
+                // Close data connection
+                _dataConnectionManager.CloseDataConnection();
+
+                // Read the transfer complete response (226)
+                var completeResponse = ReadResponse();
+
+                // Parse the MLSD response
+                return MlsdParser.Parse(mlsdData);
+            }
+        }
+
+        /// <summary>
+        /// 内部 LIST 目录列表方法（已在 _commandLock 内，无需再次加锁）
+        /// </summary>
+        private List<FtpFileInfo> ListDirectoryInternal()
+        {
+            // Establish data connection
+            var dataClient = EstablishDataConnection();
+
+            // Send LIST command
+            SendCommand(CommandBuilder.List());
+            var response = ReadResponse();
+
+            if (!response.IsPositivePreliminary && !response.IsSuccess)
+            {
+                _dataConnectionManager.CloseDataConnection();
+                throw new IOException($"LIST命令失败: {response.Code} {response.Message}");
+            }
+
+            // Read data from data connection using CommandEncoding
+            string listData;
+            try
+            {
+                using (var dataStream = GetDataStream(dataClient))
+                using (var dataReader = new StreamReader(dataStream, CommandEncoding))
+                {
+                    listData = dataReader.ReadToEnd();
+                }
+            }
+            catch (AuthenticationException ex)
+            {
+                _dataConnectionManager.CloseDataConnection();
+                throw new IOException($"数据通道加密握手失败：{ex.Message}", ex);
+            }
+
+            // Close data connection
+            _dataConnectionManager.CloseDataConnection();
+
+            // Read the transfer complete response (226)
+            var completeResponse = ReadResponse();
+
+            // Parse the directory listing
+            return FileListParser.Parse(listData);
         }
 
         /// <summary>
@@ -533,6 +724,20 @@ namespace FtpClient.Protocol
         }
 
         /// <summary>
+        /// 发送NOOP命令（Keep-Alive心跳）
+        /// </summary>
+        /// <returns>服务器响应</returns>
+        public FtpResponse SendNoop()
+        {
+            lock (_commandLock)
+            {
+                EnsureAuthenticated();
+                SendCommand(CommandBuilder.Noop());
+                return ReadResponse();
+            }
+        }
+
+        /// <summary>
         /// 关闭当前数据连接（TcpClient），确保 TCP FIN 被发送到服务器
         /// </summary>
         public void CloseDataConnection()
@@ -541,6 +746,145 @@ namespace FtpClient.Protocol
         }
 
         #region Helper Methods
+
+        /// <summary>
+        /// 内部 UTF-8 协商方法（Login 中调用，已在 _commandLock 内，无需再次加锁）
+        /// </summary>
+        private void NegotiateUtf8Internal()
+        {
+            SendCommand(CommandBuilder.OptsUtf8On());
+            var response = ReadResponse();
+
+            if (response.Code == 200)
+            {
+                CommandEncoding = new UTF8Encoding(false);
+                IsUtf8Active = true;
+                RebuildStreamReaderWriter(new UTF8Encoding(false));
+                return;
+            }
+
+            // 500/502: 服务器不支持该命令，回退到系统默认编码
+            if (response.Code == 500 || response.Code == 502)
+            {
+                CommandEncoding = Encoding.Default;
+                IsUtf8Active = false;
+                OnResponseReceived($"[警告] UTF-8 协商被服务器拒绝 (响应码 {response.Code})，回退到系统默认编码");
+                return;
+            }
+
+            // 其他响应码：同样回退并警告
+            CommandEncoding = Encoding.Default;
+            IsUtf8Active = false;
+            OnResponseReceived($"[警告] UTF-8 协商收到意外响应 (响应码 {response.Code})，回退到系统默认编码");
+        }
+
+        /// <summary>
+        /// 使用指定编码重建控制连接的 StreamReader 和 StreamWriter
+        /// 不关闭底层流（leaveOpen: true），以保持 TCP/TLS 连接
+        /// </summary>
+        private void RebuildStreamReaderWriter(Encoding encoding)
+        {
+            if (_controlClient == null) return;
+
+            // 获取底层流（可能是 NetworkStream 或 SslStream）
+            Stream baseStream;
+            if (_reader != null)
+            {
+                baseStream = _reader.BaseStream;
+            }
+            else
+            {
+                baseStream = _controlClient.GetStream();
+            }
+
+            // 用 leaveOpen: true 创建新的 Reader/Writer，不关闭底层流
+            _reader = new StreamReader(baseStream, encoding, detectEncodingFromByteOrderMarks: false, bufferSize: 1024, leaveOpen: true);
+            _writer = new StreamWriter(baseStream, encoding, bufferSize: 1024, leaveOpen: true) { AutoFlush = true };
+        }
+
+        /// <summary>
+        /// 执行隐式TLS升级流程：TCP连接后直接TLS握手 → PBSZ 0 → PROT P
+        /// 不读取明文欢迎消息，不发送AUTH TLS命令
+        /// </summary>
+        /// <exception cref="IOException">TLS握手失败或PBSZ/PROT P失败</exception>
+        /// <exception cref="AuthenticationException">TLS握手失败</exception>
+        private void UpgradeToImplicitTls()
+        {
+            // 初始化TlsManager（复用现有证书验证逻辑）
+            _tlsManager = new TlsManager(TlsSettings);
+
+            // 直接对TCP流进行TLS握手，10秒超时
+            var networkStream = _controlClient!.GetStream();
+            SslStream sslStream;
+            try
+            {
+                var tlsTask = Task.Run(() => _tlsManager.WrapControlStream(networkStream, _host!));
+                if (!tlsTask.Wait(TimeSpan.FromSeconds(10)))
+                {
+                    CleanupConnection();
+                    throw new TimeoutException("隐式FTPS TLS握手超时（10秒）");
+                }
+                sslStream = tlsTask.Result;
+            }
+            catch (AggregateException ae) when (ae.InnerException is AuthenticationException authEx)
+            {
+                CleanupConnection();
+                throw new AuthenticationException($"隐式FTPS TLS握手失败: {authEx.Message}", authEx);
+            }
+            catch (AggregateException ae)
+            {
+                CleanupConnection();
+                throw new IOException($"隐式FTPS TLS握手失败: {ae.InnerException?.Message ?? ae.Message}", ae.InnerException ?? ae);
+            }
+            catch (AuthenticationException ex)
+            {
+                CleanupConnection();
+                throw new AuthenticationException($"隐式FTPS TLS握手失败: {ex.Message}", ex);
+            }
+            catch (TimeoutException)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                CleanupConnection();
+                throw new IOException($"隐式FTPS TLS握手失败: {ex.Message}", ex);
+            }
+
+            // 使用加密后的SslStream重建StreamReader和StreamWriter
+            _reader = new StreamReader(sslStream, Encoding.ASCII);
+            _writer = new StreamWriter(sslStream, new UTF8Encoding(false)) { AutoFlush = true };
+
+            // 触发TLS握手完成事件
+            OnTlsHandshakeCompleted(new TlsHandshakeEventArgs
+            {
+                TlsVersion = _tlsManager.NegotiatedProtocol,
+                CipherSuite = _tlsManager.NegotiatedCipherSuite,
+                Message = $"隐式FTPS TLS握手成功 - 版本: {_tlsManager.NegotiatedProtocol}, 密码套件: {_tlsManager.NegotiatedCipherSuite}"
+            });
+
+            // 读取加密后的220欢迎消息
+            var welcomeResponse = ReadResponse();
+            // 欢迎消息非220也不阻止连接，但记录日志
+
+            // 发送PBSZ 0命令保护数据通道
+            SendCommand(CommandBuilder.Pbsz(0));
+            var pbszResponse = ReadResponse();
+            if (pbszResponse.Code != 200)
+            {
+                CleanupConnection();
+                throw new IOException($"数据通道保护协商失败：PBSZ 0命令失败 ({pbszResponse.Code} {pbszResponse.Message})");
+            }
+
+            // 发送PROT P命令
+            SendCommand(CommandBuilder.ProtP());
+            var protResponse = ReadResponse();
+            if (protResponse.Code != 200)
+            {
+                CleanupConnection();
+                throw new IOException($"数据通道保护协商失败：PROT P命令失败 ({protResponse.Code} {protResponse.Message})");
+            }
+        }
 
         /// <summary>
         /// 执行TLS升级流程：AUTH TLS → SslStream包装 → PBSZ 0 → PROT P
@@ -651,7 +995,7 @@ namespace FtpClient.Protocol
         }
 
         /// <summary>
-        /// 获取数据连接流：FTPS模式下使用TLS包装，否则返回原始NetworkStream
+        /// 获取数据连接流：FTPS模式（显式或隐式）下使用TLS包装，否则返回原始NetworkStream
         /// </summary>
         /// <param name="dataClient">已建立的数据连接TcpClient</param>
         /// <returns>用于数据传输的Stream</returns>
@@ -659,7 +1003,8 @@ namespace FtpClient.Protocol
         internal Stream GetDataStream(TcpClient dataClient)
         {
             var networkStream = dataClient.GetStream();
-            if (Mode == ConnectionMode.ExplicitFtps && _tlsManager != null && _tlsManager.IsTlsActive)
+            if ((Mode == ConnectionMode.ExplicitFtps || Mode == ConnectionMode.ImplicitFtps)
+                && _tlsManager != null && _tlsManager.IsTlsActive)
             {
                 return _tlsManager.WrapDataStream(networkStream, _host!);
             }

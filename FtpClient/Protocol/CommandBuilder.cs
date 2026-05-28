@@ -233,6 +233,53 @@ namespace FtpClient.Protocol
         }
 
         /// <summary>
+        /// 构造NOOP命令 - 空操作，用于Keep-Alive
+        /// </summary>
+        public static string Noop()
+        {
+            return BuildCommand("NOOP");
+        }
+
+        /// <summary>
+        /// 构造OPTS UTF8 ON命令 - 请求服务器启用UTF-8编码
+        /// </summary>
+        public static string OptsUtf8On()
+        {
+            return BuildCommand("OPTS UTF8 ON");
+        }
+
+        /// <summary>
+        /// 构造MLSD命令 - 获取机器可读目录列表（RFC 3659）
+        /// </summary>
+        /// <param name="path">可选的目录路径，null时列出当前目录</param>
+        public static string Mlsd(string? path = null)
+        {
+            return string.IsNullOrEmpty(path)
+                ? BuildCommand("MLSD")
+                : BuildCommand("MLSD", path);
+        }
+
+        /// <summary>
+        /// 构造XMD5命令 - 获取远程文件MD5哈希（非标准扩展）
+        /// </summary>
+        public static string Xmd5(string filename)
+        {
+            if (string.IsNullOrWhiteSpace(filename))
+                throw new ArgumentException("文件名不能为空", nameof(filename));
+            return BuildCommand("XMD5", filename);
+        }
+
+        /// <summary>
+        /// 构造XCRC命令 - 获取远程文件CRC32哈希（非标准扩展）
+        /// </summary>
+        public static string Xcrc(string filename)
+        {
+            if (string.IsNullOrWhiteSpace(filename))
+                throw new ArgumentException("文件名不能为空", nameof(filename));
+            return BuildCommand("XCRC", filename);
+        }
+
+        /// <summary>
         /// 构造无参数FTP命令
         /// </summary>
         private static string BuildCommand(string command)

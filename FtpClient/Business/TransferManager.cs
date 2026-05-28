@@ -10,11 +10,63 @@ namespace FtpClient.Business
     /// </summary>
     public class TransferManager
     {
-        private const int BufferSize = 8192;
+        private const int DefaultBufferSize = 8192;
         private const int ProgressUpdateIntervalMs = 500; // 进度更新最小间隔（毫秒），避免UI闪烁
 
         private readonly ConcurrentDictionary<string, CancellationTokenSource> _cancellationTokens = new();
         private readonly ConcurrentDictionary<string, TransferTask> _activeTasks = new();
+        private readonly LargeFileBufferSettings _bufferSettings;
+
+        /// <summary>
+        /// 连接韧性管理器，用于传输异常时自动重连
+        /// </summary>
+        public ConnectionResilienceManager? ResilienceManager { get; set; }
+
+        /// <summary>
+        /// 传输限速器，控制上传/下载带宽。可在传输过程中动态调整限速值。
+        /// </summary>
+        public SpeedLimiter? SpeedLimiter { get; set; }
+
+        /// <summary>
+        /// 创建传输管理器，使用默认缓冲区配置（Dynamic模式）
+        /// </summary>
+        public TransferManager() : this(new LargeFileBufferSettings())
+        {
+        }
+
+        /// <summary>
+        /// 创建传输管理器，指定缓冲区配置
+        /// </summary>
+        /// <param name="bufferSettings">缓冲区配置</param>
+        public TransferManager(LargeFileBufferSettings bufferSettings)
+        {
+            _bufferSettings = bufferSettings ?? throw new ArgumentNullException(nameof(bufferSettings));
+        }
+
+        /// <summary>
+        /// 根据文件大小和配置计算传输缓冲区大小
+        /// </summary>
+        /// <param name="fileSize">文件大小（字节）</param>
+        /// <param name="settings">缓冲区配置</param>
+        /// <returns>缓冲区大小（字节）</returns>
+        public static int CalculateBufferSize(long fileSize, LargeFileBufferSettings settings)
+        {
+            if (settings.Mode == BufferMode.Fixed && settings.FixedBufferSizeKB.HasValue)
+            {
+                return settings.FixedBufferSizeKB.Value * 1024;
+            }
+
+            // Dynamic mode
+            const long TenMB = 10L * 1024 * 1024;
+            const long HundredMB = 100L * 1024 * 1024;
+
+            if (fileSize < TenMB)
+                return 8192;          // 8KB
+            else if (fileSize <= HundredMB)
+                return 65536;         // 64KB
+            else
+                return 262144;        // 256KB
+        }
 
         /// <summary>
         /// 传输进度变更事件
@@ -162,6 +214,9 @@ namespace FtpClient.Business
                 task.Status = TransferStatus.Transferring;
                 task.StartTime = DateTime.Now;
 
+                // 重置限速器计时器（新传输开始）
+                SpeedLimiter?.Reset();
+
                 // 持有命令锁，确保整个传输流程不会被其他命令打断
                 lock (client.CommandLock)
                 {
@@ -186,8 +241,7 @@ namespace FtpClient.Business
                     task.TransferredBytes = offset;
 
                     // Transfer data with progress reporting and speed calculation
-                    TransferData(networkStream, fileStream, task, cancellationToken);
-
+                    TransferData(networkStream, fileStream, task, TransferDirection.Download, cancellationToken, _bufferSettings);
                     if (cancellationToken.IsCancellationRequested)
                     {
                         return;
@@ -214,6 +268,16 @@ namespace FtpClient.Business
             }
             catch (Exception ex)
             {
+                // 尝试自动重连：当异常满足重连条件时调用 ResilienceManager
+                if (ConnectionResilienceManager.ShouldReconnect(ex) && ResilienceManager != null)
+                {
+                    if (ResilienceManager.TryReconnect())
+                    {
+                        // 重连成功 - 已传输的字节作为断点续传偏移量
+                        // 现有的 resume 机制会在用户或批量重试时从中断点恢复传输
+                    }
+                }
+
                 task.Status = TransferStatus.Interrupted;
                 task.SpeedBytesPerSecond = 0;
                 task.EstimatedTimeRemaining = TimeSpan.Zero;
@@ -235,6 +299,9 @@ namespace FtpClient.Business
             {
                 task.Status = TransferStatus.Transferring;
                 task.StartTime = DateTime.Now;
+
+                // 重置限速器计时器（新传输开始）
+                SpeedLimiter?.Reset();
 
                 // Get local file size
                 var fileInfo = new FileInfo(task.LocalPath);
@@ -263,8 +330,7 @@ namespace FtpClient.Business
                     task.TransferredBytes = offset;
 
                     // Transfer data with progress reporting and speed calculation
-                    TransferData(fileStream, networkStream, task, cancellationToken);
-
+                    TransferData(fileStream, networkStream, task, TransferDirection.Upload, cancellationToken, _bufferSettings);
                     if (cancellationToken.IsCancellationRequested)
                     {
                         return;
@@ -303,6 +369,16 @@ namespace FtpClient.Business
             }
             catch (Exception ex)
             {
+                // 尝试自动重连：当异常满足重连条件时调用 ResilienceManager
+                if (ConnectionResilienceManager.ShouldReconnect(ex) && ResilienceManager != null)
+                {
+                    if (ResilienceManager.TryReconnect())
+                    {
+                        // 重连成功 - 已传输的字节作为断点续传偏移量
+                        // 现有的 resume 机制会在用户或批量重试时从中断点恢复传输
+                    }
+                }
+
                 task.Status = TransferStatus.Interrupted;
                 task.SpeedBytesPerSecond = 0;
                 task.EstimatedTimeRemaining = TimeSpan.Zero;
@@ -321,10 +397,13 @@ namespace FtpClient.Business
         /// <param name="source">源数据流</param>
         /// <param name="destination">目标数据流</param>
         /// <param name="task">传输任务</param>
+        /// <param name="direction">传输方向（上传或下载）</param>
         /// <param name="cancellationToken">取消令牌</param>
-        private void TransferData(Stream source, Stream destination, TransferTask task, CancellationToken cancellationToken)
+        /// <param name="bufferSettings">缓冲区配置</param>
+        private void TransferData(Stream source, Stream destination, TransferTask task, TransferDirection direction, CancellationToken cancellationToken, LargeFileBufferSettings bufferSettings)
         {
-            var buffer = new byte[BufferSize];
+            int bufferSize = CalculateBufferSize(task.TotalBytes, bufferSettings);
+            var buffer = new byte[bufferSize];
             var speedTracker = new SpeedTracker();
             long lastProgressUpdateTick = Environment.TickCount64;
 
@@ -335,6 +414,17 @@ namespace FtpClient.Business
 
                 destination.Write(buffer, 0, bytesRead);
                 task.TransferredBytes += bytesRead;
+
+                // 限速：每次读写后计算是否需要延迟
+                var limiter = SpeedLimiter;
+                if (limiter != null)
+                {
+                    int delayMs = limiter.CalculateDelay(direction, bytesRead);
+                    if (delayMs > 0)
+                    {
+                        Thread.Sleep(delayMs);
+                    }
+                }
 
                 // Update speed calculation
                 speedTracker.AddBytes(bytesRead);

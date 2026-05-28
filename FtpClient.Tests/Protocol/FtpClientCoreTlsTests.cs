@@ -78,6 +78,11 @@ namespace FtpClient.Tests.Protocol
                 line = reader.ReadLine();
                 if (line != null) commandsReceived.Add(line);
                 writer.Write("230 Login successful\r\n");
+
+                // 读取OPTS UTF8 ON命令（Login成功后自动发送）
+                line = reader.ReadLine();
+                if (line != null) commandsReceived.Add(line);
+                writer.Write("200 UTF8 set to on\r\n");
             });
 
             using var client = new FtpClientCore();

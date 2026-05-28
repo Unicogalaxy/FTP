@@ -56,6 +56,11 @@ namespace FtpClient.Models
         /// <summary>
         /// Explicit FTPS（显式TLS，先TCP后AUTH TLS升级）
         /// </summary>
-        ExplicitFtps
+        ExplicitFtps,
+
+        /// <summary>
+        /// Implicit FTPS（隐式TLS，连接后直接TLS握手，默认端口990）
+        /// </summary>
+        ImplicitFtps
     }
 }
