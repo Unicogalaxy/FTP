@@ -1076,8 +1076,58 @@ namespace FtpClient.Forms
         {
             try
             {
+                // 1. 停止 Keep-Alive 定时器，避免断开过程中尝试发送 NOOP
                 _resilienceManager?.Dispose();
                 _resilienceManager = null;
+
+                // 2. 取消所有活跃传输任务（设置 CancellationToken）
+                var cancelledTasks = _transferManager?.CancelAllTransfers() ?? new List<TransferTask>();
+
+                // 3. 关闭数据连接，解除 TransferData 中阻塞的 source.Read()
+                //    后台传输线程收到 IOException 后会退出 lock 块，释放 CommandLock
+                if (cancelledTasks.Count > 0)
+                {
+                    _ftpClient?.CloseDataConnection();
+
+                    // 等待后台传输任务退出 lock 块（最多 2 秒）
+                    var waitStart = Environment.TickCount64;
+                    while (Environment.TickCount64 - waitStart < 2000)
+                    {
+                        bool allDone = true;
+                        foreach (var task in cancelledTasks)
+                        {
+                            if (task.Status == TransferStatus.Transferring)
+                            {
+                                allDone = false;
+                                break;
+                            }
+                        }
+                        if (allDone) break;
+                        Thread.Sleep(50);
+                    }
+
+                    // 4. 消费服务器因数据连接关闭而发送的 226（或中止后的 426）响应
+                    //    必须在 CorrectTransferredBytes 之前处理，否则 GetFileSize(SIZE)
+                    //    的 ReadResponse 会读到陈旧的 226，导致校正失败
+                    try
+                    {
+                        _ftpClient?.FinalizeTransfer();
+                    }
+                    catch { }
+
+                    // 5. 校正 TransferredBytes：查询服务器实际文件大小（SIZE）来修正传输进度，
+                    //    防止 TCP 缓冲区数据未送达导致 TransferredBytes 虚高，
+                    //    恢复时 REST 位置超过服务器文件大小引发 554 错误
+                    CorrectTransferredBytes(cancelledTasks);
+                }
+
+                // 5. 保存进度到数据库（此时 TransferredBytes 已校正）
+                foreach (var task in cancelledTasks)
+                {
+                    try { _resumeManager?.SaveProgress(task); } catch { }
+                }
+
+                // 6. 安全断开 FTP 连接（此时 CommandLock 已可用，不会发生死锁）
                 _ftpClient?.Disconnect();
             }
             catch { }
@@ -1106,29 +1156,65 @@ namespace FtpClient.Forms
             // 保存 UI 状态（窗口尺寸/位置、分割器比例、目录路径）
             SaveUiState();
 
-            // 保存所有正在传输或等待中的任务进度
-            if (_resumeManager != null)
+            // 1. 停止 Keep-Alive 定时器
+            _resilienceManager?.Dispose();
+            _resilienceManager = null;
+
+            // 2. 取消所有活跃传输任务并保存进度
+            if (_transferManager != null)
             {
                 var activeTasks = _transferManager.ActiveTasks;
+                var interruptedTasks = new List<TransferTask>();
                 foreach (var task in activeTasks)
                 {
                     if (task.Status == TransferStatus.Transferring || task.Status == TransferStatus.Waiting)
                     {
-                        try
-                        {
-                            task.Status = TransferStatus.Interrupted;
-                            _resumeManager.SaveProgress(task);
-                        }
-                        catch { }
+                        // 取消 CTS 以通知后台线程停止
+                        _transferManager.CancelTransfer(task);
+                        task.Status = TransferStatus.Interrupted; // 覆写为 Interrupted 以便恢复
+                        interruptedTasks.Add(task);
                     }
+                }
+
+                // 3. 关闭数据连接，解除 TransferData 中阻塞的 source.Read()
+                if (interruptedTasks.Count > 0)
+                {
+                    _ftpClient?.CloseDataConnection();
+
+                    // 等待后台传输任务退出 lock 块（最多 2 秒）
+                    var waitStart = Environment.TickCount64;
+                    while (Environment.TickCount64 - waitStart < 2000)
+                    {
+                        bool allDone = true;
+                        foreach (var task in interruptedTasks)
+                        {
+                            if (task.Status == TransferStatus.Transferring)
+                            {
+                                allDone = false;
+                                break;
+                            }
+                        }
+                        if (allDone) break;
+                        Thread.Sleep(50);
+                    }
+
+                    // 消费服务器因数据连接关闭而发送的 226 响应
+                    try { _ftpClient?.FinalizeTransfer(); } catch { }
+
+                    // 4. 校正 TransferredBytes（查询实际文件大小）
+                    CorrectTransferredBytes(interruptedTasks);
+                }
+
+                // 5. 保存进度到数据库
+                foreach (var task in interruptedTasks)
+                {
+                    try { _resumeManager?.SaveProgress(task); } catch { }
                 }
             }
 
-            // 断开FTP连接
+            // 6. 断开FTP连接（此时 CommandLock 已可用）
             try
             {
-                _resilienceManager?.Dispose();
-                _resilienceManager = null;
                 _ftpClient?.Disconnect();
                 _ftpClient?.Dispose();
             }
@@ -1685,6 +1771,13 @@ namespace FtpClient.Forms
                 {
                     try
                     {
+                        // ⚠️ 先删除旧记录，再创建恢复任务。
+                        // 因为 ResumeTransfer 会立即在后台线程启动传输，如果传输失败，
+                        // TransferError 处理程序会根据错误类型决定是否重新保存进度。
+                        // 如果先创建任务再删除，可能出现：任务失败 → SaveProgress → 然后我们删除 →
+                        // 导致新保存的进度被误删。
+                        _resumeManager.RemoveRecord(record.Id);
+
                         var task = _resumeManager.ResumeTransfer(record, _ftpClient, _transferManager);
                         AddTransferQueueItem(task);
                         resumed++;
@@ -1692,6 +1785,8 @@ namespace FtpClient.Forms
                     catch (Exception ex)
                     {
                         AppendLog($"恢复任务失败 ({Path.GetFileName(record.LocalFilePath)}): {ex.Message}");
+                        // 验证失败（如文件大小不匹配）说明记录已过期
+                        // 记录已在上面的 RemoveRecord 中删除，无需再次删除
                     }
                 }
 
@@ -1801,14 +1896,114 @@ namespace FtpClient.Forms
                 BeginInvoke(() =>
                 {
                     UpdateTransferQueueItem(e.Task);
-                    _resumeManager?.SaveProgress(e.Task);
+                    HandleTransferError(e.Task, e.Error);
                     AppendLog($"传输错误: {e.Error.Message}");
                 });
             }
             else
             {
                 UpdateTransferQueueItem(e.Task);
+                HandleTransferError(e.Task, e.Error);
                 AppendLog($"传输错误: {e.Error.Message}");
+            }
+        }
+
+        /// <summary>
+        /// 处理传输错误：永久性错误（如 550 文件不存在、554 REST位置超限）
+        /// 删除过期记录而非重新保存，防止下次恢复时重复尝试已无效的断点。
+        /// 非永久性错误仍保存进度以便后续恢复。
+        /// </summary>
+        private void HandleTransferError(TransferTask task, Exception error)
+        {
+            if (_resumeManager == null) return;
+
+            // 判断是否为永久性错误（重试也无法恢复）
+            bool isPermanent = IsPermanentTransferError(error);
+
+            if (isPermanent && task.IsResume)
+            {
+                // 永久性错误 + 来自断点续传记录 → 删除过期记录
+                if (task.SourceRecordId.HasValue)
+                {
+                    try { _resumeManager.RemoveRecord(task.SourceRecordId.Value); } catch { }
+                }
+                AppendLog($"  已清理过期断点记录: {Path.GetFileName(task.LocalPath)}");
+            }
+            else
+            {
+                // 非永久性错误（网络中断等）→ 保存进度以便下次恢复
+                try { _resumeManager.SaveProgress(task); } catch { }
+            }
+        }
+
+        /// <summary>
+        /// 判断传输错误是否为永久性错误（重试不会成功）
+        /// </summary>
+        private static bool IsPermanentTransferError(Exception error)
+        {
+            string message = error.Message;
+            // 550: 文件/目录不存在
+            // 553: 文件名不允许
+            // 554: REST位置超过文件大小（远程文件已被修改）
+            return message.Contains("550") || message.Contains("553") || message.Contains("554") ||
+                   error is FileNotFoundException;
+        }
+
+        /// <summary>
+        /// 校正传输任务的 TransferredBytes，使其与实际文件大小一致。
+        /// 断开数据连接后，部分已 Write 的数据可能仍在 TCP 缓冲区中未送达服务器，
+        /// 导致 task.TransferredBytes 虚高。恢复时 REST 偏移超过服务器实际文件大小
+        /// 会收到 554 错误，因此需要在保存进度前校正。
+        /// - 上传任务：查询服务器上的实际文件大小（SIZE 命令）
+        /// - 下载任务：查询本地文件的实际大小
+        /// </summary>
+        /// <param name="tasks">需要校正的传输任务列表</param>
+        private void CorrectTransferredBytes(List<TransferTask> tasks)
+        {
+            if (_ftpClient == null) return;
+
+            foreach (var task in tasks)
+            {
+                try
+                {
+                    if (task.Direction == TransferDirection.Upload)
+                    {
+                        // 上传：查询服务器上的实际文件大小
+                        try
+                        {
+                            long serverFileSize = _ftpClient.GetFileSize(task.RemotePath);
+                            if (serverFileSize < task.TransferredBytes && serverFileSize > 0)
+                            {
+                                long delta = task.TransferredBytes - serverFileSize;
+                                task.TransferredBytes = serverFileSize;
+                                AppendLog($"  进度校正 [{Path.GetFileName(task.LocalPath)}]: -{FormatFileSize(delta)} (缓冲区数据未送达)");
+                            }
+                        }
+                        catch
+                        {
+                            // SIZE 命令失败（如文件不存在），不做校正
+                        }
+                    }
+                    else
+                    {
+                        // 下载：使用本地文件的实际大小
+                        try
+                        {
+                            if (File.Exists(task.LocalPath))
+                            {
+                                var fileInfo = new FileInfo(task.LocalPath);
+                                if (fileInfo.Length < task.TransferredBytes && fileInfo.Length > 0)
+                                {
+                                    long delta = task.TransferredBytes - fileInfo.Length;
+                                    task.TransferredBytes = fileInfo.Length;
+                                    AppendLog($"  进度校正 [{Path.GetFileName(task.LocalPath)}]: -{FormatFileSize(delta)} (缓冲区数据未写入磁盘)");
+                                }
+                            }
+                        }
+                        catch { }
+                    }
+                }
+                catch { }
             }
         }
 

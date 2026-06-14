@@ -205,6 +205,34 @@ namespace FtpClient.Business
         }
 
         /// <summary>
+        /// 取消所有活跃传输任务并返回被取消的任务列表
+        /// </summary>
+        /// <returns>被取消的任务列表</returns>
+        public List<TransferTask> CancelAllTransfers()
+        {
+            var cancelledTasks = new List<TransferTask>();
+
+            foreach (var kvp in _activeTasks)
+            {
+                var task = kvp.Value;
+                if (task.Status == TransferStatus.Transferring || task.Status == TransferStatus.Waiting)
+                {
+                    if (_cancellationTokens.TryRemove(task.Id, out var cts))
+                    {
+                        cts.Cancel();
+                        cts.Dispose();
+                    }
+                    task.Status = TransferStatus.Cancelled;
+                    task.SpeedBytesPerSecond = 0;
+                    task.EstimatedTimeRemaining = TimeSpan.Zero;
+                    cancelledTasks.Add(task);
+                }
+            }
+
+            return cancelledTasks;
+        }
+
+        /// <summary>
         /// 执行下载操作（后台线程）
         /// </summary>
         private void ExecuteDownload(FtpClientCore client, TransferTask task, long offset, CancellationToken cancellationToken)

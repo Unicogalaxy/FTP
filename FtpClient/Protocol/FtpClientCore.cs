@@ -692,24 +692,28 @@ namespace FtpClient.Protocol
 
         /// <summary>
         /// 中止当前传输（ABOR命令）
+        /// 使用 CommandLock 确保 ABOR 命令/响应序列不会与 SIZE 等其他控制连接操作交错
         /// </summary>
         public void Abort()
         {
-            if (!IsConnected)
-                return;
-
-            SendCommand(CommandBuilder.Abor());
-            var response = ReadResponse();
-
-            // ABOR may return 426 (transfer aborted) followed by 226, or just 226
-            if (response.Code == 426)
+            lock (_commandLock)
             {
-                // Read the follow-up 226 response
-                ReadResponse();
-            }
+                if (!IsConnected)
+                    return;
 
-            _dataConnectionManager.CloseDataConnection();
-            State = FtpConnectionState.Authenticated;
+                SendCommand(CommandBuilder.Abor());
+                var response = ReadResponse();
+
+                // ABOR may return 426 (transfer aborted) followed by 226, or just 226
+                if (response.Code == 426)
+                {
+                    // Read the follow-up 226 response
+                    ReadResponse();
+                }
+
+                _dataConnectionManager.CloseDataConnection();
+                State = FtpConnectionState.Authenticated;
+            }
         }
 
         /// <summary>

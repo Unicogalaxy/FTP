@@ -11,6 +11,7 @@ namespace FtpClient.Business
     public class ResumeManager
     {
         private readonly DatabaseManager _db;
+        private readonly object _saveLock = new object();  // 保护 SaveProgress 调用序列化
 
         /// <summary>
         /// 当前连接的服务器地址
@@ -37,33 +38,45 @@ namespace FtpClient.Business
         }
 
         /// <summary>
-        /// 保存传输进度 - 将TransferTask的当前状态持久化为Transfer_Record
+        /// 保存传输进度 - 将TransferTask的当前状态持久化为Transfer_Record。
+        /// 保存前会删除同一文件（服务器+远程路径+本地路径+方向）的旧记录，
+        /// 确保同一文件在数据库中只有一条记录，防止断点续传时重复恢复。
         /// </summary>
         /// <param name="task">当前传输任务</param>
         public void SaveProgress(TransferTask task)
         {
             if (task == null) throw new ArgumentNullException(nameof(task));
 
-            var record = new TransferRecord
+            // 串行化保存操作，防止同一文件的多次 SaveProgress 并发执行
+            // 导致 DELETE-INSERT 之间的竞态条件产生重复记录
+            lock (_saveLock)
             {
-                ServerAddress = ServerAddress,
-                ServerPort = ServerPort,
-                Username = Username,
-                RemoteFilePath = task.RemotePath,
-                LocalFilePath = task.LocalPath,
-                FileSize = task.TotalBytes,
-                TransferredBytes = task.TransferredBytes,
-                Direction = task.Direction,
-                Status = task.Status
-            };
+                var record = new TransferRecord
+                {
+                    ServerAddress = ServerAddress,
+                    ServerPort = ServerPort,
+                    Username = Username,
+                    RemoteFilePath = task.RemotePath,
+                    LocalFilePath = task.LocalPath,
+                    FileSize = task.TotalBytes,
+                    TransferredBytes = task.TransferredBytes,
+                    Direction = task.Direction,
+                    Status = task.Status
+                };
 
-            _db.InsertRecord(record);
+                // 删除同一文件的旧记录，确保数据库中只有最新的一条进度
+                _db.DeleteRecordsByFileIdentity(ServerAddress, ServerPort,
+                    task.RemotePath, task.LocalPath, task.Direction);
+
+                _db.InsertRecord(record);
+            }
         }
 
         /// <summary>
-        /// 加载所有中断或取消的传输记录，并验证本地文件是否仍然存在
+        /// 加载当前服务器上所有中断或取消的传输记录，并验证本地文件是否仍然存在。
+        /// 仅返回当前 ServerAddress 匹配的记录，避免加载其他服务器的残留数据。
         /// </summary>
-        /// <returns>可恢复的传输记录列表</returns>
+        /// <returns>当前服务器可恢复的传输记录列表</returns>
         public List<TransferRecord> LoadInterruptedRecords()
         {
             var interruptedRecords = _db.GetRecordsByStatus(TransferStatus.Interrupted);
@@ -73,8 +86,12 @@ namespace FtpClient.Business
             allRecords.AddRange(interruptedRecords);
             allRecords.AddRange(cancelledRecords);
 
-            // 验证本地文件仍然存在（下载任务需要有部分文件，上传任务需要源文件存在）
-            return allRecords.Where(r => File.Exists(r.LocalFilePath)).ToList();
+            // 仅返回当前服务器的记录，并验证本地文件仍然存在
+            return allRecords
+                .Where(r => string.Equals(r.ServerAddress, ServerAddress, StringComparison.OrdinalIgnoreCase)
+                         && r.ServerPort == ServerPort
+                         && File.Exists(r.LocalFilePath))
+                .ToList();
         }
 
         /// <summary>
@@ -155,15 +172,21 @@ namespace FtpClient.Business
             }
 
             // 尝试通过REST恢复传输
+            TransferTask task;
             try
             {
-                return transferManager.ResumeTransfer(record, client);
+                task = transferManager.ResumeTransfer(record, client);
             }
             catch (IOException ex) when (IsRestNotSupportedError(ex))
             {
                 // 服务器不支持REST命令，执行降级逻辑
-                return HandleRestNotSupported(record, client, transferManager);
+                task = HandleRestNotSupported(record, client, transferManager);
             }
+
+            // 标记任务来源，以便在永久性错误时清理数据库记录
+            task.SourceRecordId = record.Id;
+
+            return task;
         }
 
         /// <summary>

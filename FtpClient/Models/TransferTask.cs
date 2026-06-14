@@ -16,6 +16,17 @@ namespace FtpClient.Models
         public TimeSpan EstimatedTimeRemaining { get; set; }
 
         /// <summary>
+        /// 如果此任务是从断点续传记录恢复的，则记录原始数据库记录ID。
+        /// 用于在永久性错误时清理过期记录，避免下次恢复时重复加载。
+        /// </summary>
+        public int? SourceRecordId { get; set; }
+
+        /// <summary>
+        /// Whether this task was created from a resume (breakpoint) record.
+        /// </summary>
+        public bool IsResume => SourceRecordId.HasValue;
+
+        /// <summary>
         /// 关联的批量操作 ID，null 表示单文件操作
         /// </summary>
         public string? BatchId { get; set; }

@@ -132,6 +132,38 @@ namespace FtpClient.Data
         }
 
         /// <summary>
+        /// 按文件标识（服务器+远程路径+本地路径+方向）删除所有匹配的旧记录。
+        /// 在保存新进度前调用，确保同一文件在数据库中只有一条记录，防止断点续传时重复恢复。
+        /// </summary>
+        /// <param name="serverAddress">服务器地址</param>
+        /// <param name="serverPort">服务器端口</param>
+        /// <param name="remoteFilePath">远程文件路径</param>
+        /// <param name="localFilePath">本地文件路径</param>
+        /// <param name="direction">传输方向</param>
+        /// <returns>删除的记录数</returns>
+        public int DeleteRecordsByFileIdentity(string serverAddress, int serverPort,
+            string remoteFilePath, string localFilePath, TransferDirection direction)
+        {
+            EnsureConnection();
+
+            const string sql = @"DELETE FROM Transfer_Record
+                WHERE ServerAddress = @ServerAddress
+                  AND ServerPort = @ServerPort
+                  AND RemoteFilePath = @RemoteFilePath
+                  AND LocalFilePath = @LocalFilePath
+                  AND Direction = @Direction";
+
+            using var command = new MySqlCommand(sql, _connection);
+            command.Parameters.AddWithValue("@ServerAddress", serverAddress);
+            command.Parameters.AddWithValue("@ServerPort", serverPort);
+            command.Parameters.AddWithValue("@RemoteFilePath", remoteFilePath);
+            command.Parameters.AddWithValue("@LocalFilePath", localFilePath);
+            command.Parameters.AddWithValue("@Direction", direction.ToString());
+
+            return command.ExecuteNonQuery();
+        }
+
+        /// <summary>
         /// 按状态查询记录列表
         /// </summary>
         /// <param name="status">传输状态</param>
